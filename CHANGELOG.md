@@ -9,6 +9,21 @@ on PyPI — a changelog that claims a release which is not installable is worse 
 Entries record *why* a change was made where the reason is not obvious from the name. Anything that
 can change a number a user has already published is called out explicitly.
 
+## [0.7.0] — unreleased
+
+The stage gate, built for thalweg's ladder of model stages. **Purely additive.**
+
+### Added
+
+- **`modverif.stagegate`:** whether a change to a river-flow model is kept, judged on split-sample validation scores at
+  several gauges (`compare`, `verdict`).
+  - Three verdicts with a reason: keep, decide (it helps, but a person looks) and leave out ("confidently worse", "no clear
+    benefit" or "could not tell").
+  - The interval is a t interval on a delete-one-water-year jackknife, left out jointly across gauges within each direction
+    and recomputed directly from the hours. There are no random numbers: the same inputs give the same verdict.
+  - A year-resampling percentile interval was rejected because it covered 73–90 % against a 90 % target. The jackknife
+    reads 86–96 % on the same synthetic worlds, and it still assumes independent years.
+
 ## [0.6.0] — 2026-10-06
 
 River-flow skill scores, built for thalweg's stage-comparison gate. **Purely additive.**
