@@ -36,6 +36,10 @@ All inputs/outputs use the [cfdb](https://github.com/mullenkamp/cfdb) format. St
   because none of it is spatial.
 - `modverif/crossval.py` — Out-of-sample assessment: leave-one-out, leave-one-group-out, and a
   hold-out-high extrapolation test.
+- `modverif/flow.py` — Water-balance checks for river gauges: water years, coverage, the implied P multiplier, Pettitt step tests.
+- `modverif/flowskill.py` — Skill scores on the scored hours only: KGE′, the low-flow score with β_low, ε, the climatology benchmark.
+- `modverif/stagegate.py` — Whether a change to a flow model is kept: a jackknife interval across water years and a rule with three
+  verdicts. Deterministic, and its numbers come from the caller (`Rules` has no defaults). Built for thalweg (`docs/evaluation.md` §2.3).
 - `modverif/wrfio.py` — Legacy WRF I/O using h5py.
 
 ⚠ **Two cross-correlation functions coexist in `metrics.py` with OPPOSITE sign conventions**
