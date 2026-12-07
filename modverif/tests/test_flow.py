@@ -417,3 +417,217 @@ def test_rule_rarely_turns_red_without_a_step():
     rng = np.random.default_rng(8)
     reds = sum('red' in _classify(_gauges(rng, [0.13, 0.06, 0.18, 0.15]), rng) for _ in range(80))
     assert reds <= 8
+
+
+# --- baseflow index -----------------------------------------------------------------------------
+# Ladson et al. (2013) Table 3: Bass River at Loch, 67 daily flows (ML/d) and the published baseflow at α = 0.98,
+# transcribed from the paper's page image in the gorge lab (wrf-model-eval lab/2026-10_gorge_catchment_dynamics).
+
+LADSON_FLOW = np.array([5, 7, 108, 117, 57, 36, 26, 95, 1169, 308, 144, 89, 62, 48, 40, 35, 73, 82, 342, 393, 310, 275,
+                        260, 245, 256, 141, 119, 934, 382, 158, 96, 122, 103, 83, 67, 148, 366, 161, 119, 82, 330, 294,
+                        261, 266, 153, 247, 703, 498, 286, 163, 124, 85, 94, 81, 62, 47, 37, 30, 26, 24, 24, 22, 21, 20,
+                        19, 18, 18], dtype=float)
+LADSON_BASEFLOW = np.array([5, 7, 22.1, 23.2, 24.1, 24.6, 24.7, 25.3, 26.4, 27.5, 28.5, 29.5, 30.4, 30.9, 31.1, 31.2,
+                            31.7, 32.6, 33.6, 34.6, 35.5, 36.4, 37.3, 38.1, 38.9, 39.6, 40.3, 41.0, 41.7, 42.3, 42.8,
+                            43.4, 43.9, 44.3, 44.8, 45.2, 45.6, 46.0, 46.3, 46.6, 46.9, 47.2, 47.3, 47.5, 47.6, 47.7,
+                            47.3, 44.8, 42.1, 39.4, 37.3, 35.9, 34.8, 33.8, 33.0, 32.6, 32.4, 30, 26, 24, 24, 22, 21, 20,
+                            19, 18, 18])
+LADSON_TABLE5 = {0.925: 0.39, 0.980: 0.20, 0.987: 0.12}  # BFI to two decimals
+NZST = np.timedelta64(12, 'h')
+
+
+def _days(start, n):
+    return np.arange(np.datetime64(start), np.datetime64(start) + n * flow.DAY)
+
+
+def _wavy(n, base=5.0):
+    return base + np.sin(np.arange(n) / 9.0)
+
+
+def test_lyne_hollick_reproduces_ladson_table3():
+    b = flow.lyne_hollick(LADSON_FLOW, 0.98)
+    assert np.max(np.abs(b - LADSON_BASEFLOW)) <= 0.05 + 1e-9  # published to 0.1 ML/d
+    assert abs(b.sum() / LADSON_FLOW.sum() - 0.1966) < 5e-4  # published 0.20
+
+
+def test_lyne_hollick_reproduces_ladson_table5():
+    for alpha, expected in LADSON_TABLE5.items():
+        assert round(flow.lyne_hollick(LADSON_FLOW, alpha).sum() / LADSON_FLOW.sum(), 2) == expected
+
+
+def test_lyne_hollick_refuses_gaps_negatives_and_short_series():
+    for bad in (np.r_[LADSON_FLOW[:40], np.nan, LADSON_FLOW[41:]], -LADSON_FLOW, LADSON_FLOW[:31]):
+        with pytest.raises(ValueError):
+            flow.lyne_hollick(bad, 0.925)
+    with pytest.raises(ValueError, match='alpha'):
+        flow.lyne_hollick(LADSON_FLOW, 1.0)
+
+
+def _nzst_case():
+    """The day 2001-01-02 NZST is the period-ending UTC hours 2001-01-01T13 .. 2001-01-02T12."""
+    t = np.arange(np.datetime64('2001-01-01T01', 'h'), np.datetime64('2001-01-04T01', 'h'))
+    q = np.where((t >= np.datetime64('2001-01-01T13', 'h')) & (t <= np.datetime64('2001-01-02T12', 'h')), 7.0, 1.0)
+    return t, q
+
+
+def test_daily_means_uses_the_local_day_boundary():
+    t, q = _nzst_case()
+    d, qd = flow.daily_means(t, q, np.ones(len(t), bool), NZST)
+    assert dict(zip(d.astype(str), qd))['2001-01-02'] == 7.0
+
+
+def test_daily_means_invalidates_a_day_with_one_invalid_hour():
+    t, q = _nzst_case()
+    valid = t != np.datetime64('2001-01-03T05', 'h')  # one hour inside 2001-01-03 NZST
+    d, qd = flow.daily_means(t, q, valid, NZST)
+    assert np.isnan(dict(zip(d.astype(str), qd))['2001-01-03'])
+
+
+def test_daily_means_invalidates_the_day_the_record_enters_part_way():
+    t, q = _nzst_case()
+    d, qd = flow.daily_means(t, q, np.ones(len(t), bool), NZST)
+    assert np.isnan(dict(zip(d.astype(str), qd))['2001-01-01'])
+
+
+def test_daily_means_refuses_a_gapped_axis_a_negative_valid_flow_and_an_offset_without_a_unit():
+    t, q = _nzst_case()
+    ok = np.ones(len(t), bool)
+    with pytest.raises(ValueError, match='contiguous'):
+        flow.daily_means(np.delete(t, 5), np.delete(q, 5), np.delete(ok, 5), NZST)
+    with pytest.raises(ValueError, match='negative'):
+        flow.daily_means(t, -q, ok, NZST)
+    with pytest.raises(TypeError):
+        flow.daily_means(t, q, ok, np.timedelta64(12))
+    flow.daily_means(t, -q, ~ok, NZST)  # a negative value at an invalid hour is not looked at
+
+
+@pytest.mark.parametrize('offset', [np.timedelta64(12, 'h'), np.timedelta64(0, 'h'), np.timedelta64(-1, 'h'),
+                                    np.timedelta64(-8, 'h'), np.timedelta64(330, 'm')])
+def test_a_local_day_takes_its_own_dates_water_year_at_any_offset(offset):
+    # whole UTC hours covering local days 2000-11-29 .. 2000-12-02 at the given offset; a partial edge day is NaN
+    first = (np.datetime64('2000-11-29T00', 'm') - offset).astype('datetime64[h]')  # floor to the UTC hour
+    last = np.datetime64('2000-12-03T00', 'm') - offset
+    t = np.arange(first + flow.HOUR, last.astype('datetime64[h]') + flow.HOUR + (last.astype('datetime64[h]') < last),
+                  flow.HOUR)  # period-ending labels
+    d, qd = flow.daily_means(t, np.ones(len(t)), np.ones(len(t), bool), offset)
+    full = d[np.isfinite(qd)]
+    assert list(full.astype(str)) == ['2000-11-29', '2000-11-30', '2000-12-01', '2000-12-02']
+    assert list(flow.water_year_of_days(full, 12)) == [1999, 1999, 2000, 2000]
+
+
+def test_flow_segments_keep_only_runs_of_the_minimum_length():
+    v = np.r_[np.ones(299, bool), False, np.ones(300, bool)]
+    assert flow.flow_segments(v, 300) == [(300, 600)]
+
+
+def test_bfi_does_not_filter_a_fragment_shorter_than_the_minimum():
+    # 1095 days; a 150-day fragment between two long segments is neither filtered nor summed
+    qd = _wavy(1095)
+    qd[300:303] = np.nan
+    qd[453:456] = np.nan
+    qd[303:453] = 50.0
+    r = flow.bfi(_days('2000-12-01', 1095), qd, 0.925, start_month=12)
+    assert not r.used[303:453].any() and r.used[:300].all() and r.used[456:].all()
+    expect = (flow.lyne_hollick(qd[:300], 0.925).sum() + flow.lyne_hollick(qd[456:], 0.925).sum()) / \
+        (qd[:300].sum() + qd[456:].sum())
+    assert r.bfi == pytest.approx(expect, rel=1e-12)
+
+
+def test_bfi_per_year_sums_and_fraction_used_count_used_days_only():
+    # a 20-day fragment of high flow inside water year 2000, which is still >= 0.9 used (339 of 365 days)
+    qd = _wavy(1095)
+    qd[317:320] = np.nan
+    qd[340:343] = np.nan
+    qd[320:340] = 50.0
+    r = flow.bfi(_days('2000-12-01', 1095), qd, 0.925, start_month=12)
+    base = np.full(1095, np.nan)
+    base[:317] = flow.lyne_hollick(qd[:317], 0.925)
+    base[343:] = flow.lyne_hollick(qd[343:], 0.925)
+    year = np.arange(1095) < 365
+    used = np.isfinite(base)
+    assert r.per_year[2000] == pytest.approx(base[year & used].sum() / qd[year & used].sum(), rel=1e-12)
+    assert r.fraction_used == pytest.approx(used.mean(), rel=1e-12)
+    assert r.days_used == int(used.sum())
+
+
+@pytest.mark.parametrize('gap, reported', [(33, True), (41, False)])  # 332/365 = 0.910; 324/365 = 0.888
+def test_bfi_per_year_coverage_threshold_is_0_9(gap, reported):
+    qd = _wavy(1095)
+    qd[365 - gap:365] = np.nan  # the end of water year 2000; both neighbouring segments stay >= 300 days
+    r = flow.bfi(_days('2000-12-01', 1095), qd, 0.925, start_month=12)
+    assert (2000 in r.per_year) is reported and 2001 in r.per_year
+
+
+def test_bfi_per_year_coverage_counts_used_days_not_valid_days():
+    # water year 2000 has 363 valid days (0.995) but only 302 used (0.83): a 61-day fragment is valid and unfiltered
+    qd = _wavy(1095)
+    qd[[301, 363]] = np.nan
+    r = flow.bfi(_days('2000-12-01', 1095), qd, 0.925, start_month=12)
+    assert not r.used[302:363].any() and 2000 not in r.per_year and 2001 in r.per_year
+
+
+def test_bfi_per_year_uses_the_given_start_month():
+    # two whole July water years; read with a December start, only one whole year (2000) fits
+    r = flow.bfi(_days('2000-07-01', 730), _wavy(730), 0.925, start_month=7)
+    assert sorted(r.per_year) == [2000, 2001]
+
+
+def test_bfi_per_year_needs_a_whole_water_year():
+    r = flow.bfi(_days('2000-12-01', 365 + 200), _wavy(565), 0.925, start_month=12)  # 2001 is only 200 days long
+    assert sorted(r.per_year) == [2000]
+
+
+def test_bfi_per_year_drops_a_year_broken_by_a_gap():
+    # the lab's case: a 60-day gap in the second year leaves a 270-day remainder that is not filtered
+    qd = _wavy(730)
+    qd[400:460] = np.nan
+    assert sorted(flow.bfi(_days('2000-12-01', 730), qd, 0.925, start_month=12).per_year) == [2000]
+
+
+def test_bfi_gives_a_reason_when_no_segment_qualifies():
+    qd = _wavy(730)
+    qd[::200] = np.nan  # no run of 300 valid days
+    r = flow.bfi(_days('2000-12-01', 730), qd, 0.925, start_month=12)
+    assert np.isnan(r.bfi) and r.days_used == 0 and '300' in r.reason
+
+
+def test_bfi_refuses_an_axis_with_an_absent_day():
+    with pytest.raises(ValueError, match='contiguous'):
+        flow.bfi(np.delete(_days('2000-12-01', 700), 350), _wavy(699), 0.925, start_month=12)
+
+
+def _hourly_pair(n_days=760, gap=(400, 410)):
+    """Hourly sim and obs on period-ending UTC hours over whole NZST days; obs is NaN over ``gap`` days, as a gauge
+    record is, and sim (a model) is finite everywhere."""
+    t0 = np.datetime64('2000-12-01T00', 'h') - NZST + flow.HOUR
+    t = np.arange(t0, t0 + n_days * 24 * flow.HOUR, flow.HOUR)
+    k = np.arange(len(t))
+    obs = 5.0 + np.sin(k / 200.0) + 3.0 * (np.sin(k / 37.0) > 0.95)
+    sim = 1.1 * obs + 0.5 * np.cos(k / 50.0)
+    valid = np.ones(len(t), bool)
+    valid[gap[0] * 24:gap[1] * 24] = False
+    return t, sim, np.where(valid, obs, np.nan), valid
+
+
+def test_bfi_pair_of_identical_series_is_identical():
+    t, sim, obs, valid = _hourly_pair()
+    p = flow.bfi_pair(t, obs, obs, valid, 0.925, start_month=12, day_offset=NZST)
+    assert p.sim.bfi == p.obs.bfi and np.array_equal(p.sim.used, p.obs.used)
+
+
+def test_bfi_pair_filters_sim_over_the_days_obs_allows():
+    t, sim, obs, valid = _hourly_pair()
+    p = flow.bfi_pair(t, sim, obs, valid, 0.925, start_month=12, day_offset=NZST)
+    assert np.array_equal(p.sim.used, p.obs.used)
+    assert not p.sim.used[400:410].any() and p.sim.days_used == 750
+    days, sd = flow.daily_means(t, sim, valid, NZST)
+    assert p.sim.bfi == flow.bfi(days, sd, 0.925, start_month=12).bfi
+    unmasked = flow.bfi(days, flow.daily_means(t, sim, np.ones(len(t), bool), NZST)[1], 0.925, start_month=12)
+    assert unmasked.bfi != p.sim.bfi  # the case can tell a sim that ignores the mask
+
+
+def test_bfi_pair_refuses_a_non_finite_value_at_a_valid_hour():
+    t, sim, obs, valid = _hourly_pair()
+    sim[100] = np.nan
+    with pytest.raises(ValueError, match='non-finite'):
+        flow.bfi_pair(t, sim, obs, valid, 0.925, start_month=12, day_offset=NZST)

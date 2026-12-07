@@ -1,6 +1,8 @@
 """
 Water-balance checks for river-flow records against model forcing: water years, coverage, annual
-volumes, the implied precipitation multiplier, step detection and a pre-registered verdict.
+volumes, the implied precipitation multiplier, step detection and a pre-registered verdict. Also the
+baseflow index (Lyne–Hollick, as Ladson et al. 2013 standardise it), for an observed record or for
+simulated and observed flow on the same days (``bfi_pair``).
 
 Built for thalweg's step-0 water-balance gate (``thalweg/docs/evaluation.md`` §1), but nothing here
 knows about thalweg, WRF or a particular gauge: inputs are hourly series on a period-ending UTC axis
@@ -16,6 +18,7 @@ year ``Y`` starts at 00 UTC on the first day of ``start_month`` of calendar year
    that is absent from the input is as missing as one that is NaN. Counting only the hours present
    would let a record with whole months absent report full coverage.
 """
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -479,3 +482,238 @@ def double_mass(x, y) -> tuple:
     if x.shape != y.shape or not (np.isfinite(x).all() and np.isfinite(y).all()):
         raise ValueError('double_mass needs two finite series of the same length')
     return np.cumsum(x), np.cumsum(y)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Baseflow index: the Lyne–Hollick filter as Ladson et al. (2013) standardise it.
+#
+# Moved from wrf-model-eval's gorge-catchment lab (`lab/2026-10_gorge_catchment_dynamics/bfi.py`), where it reproduced
+# Ladson et al.'s worked example. The filter's statements are unchanged; the local-day offset, the water-year month and
+# the validity mask are now arguments (the lab hard-coded NZST, December and ECan's quality ranks).
+# ---------------------------------------------------------------------------------------------------------------------
+
+DAY = np.timedelta64(1, 'D')
+BFI_PASSES = 3
+BFI_REFLECT = 30
+
+
+def _one_pass(x, alpha):
+    f_prev = x[0]
+    b = np.empty_like(x)
+    b[0] = x[0] - f_prev if f_prev > 0 else x[0]
+    for k in range(1, len(x)):
+        f = alpha * f_prev + 0.5 * (1.0 + alpha) * (x[k] - x[k - 1])
+        b[k] = x[k] - f if f > 0 else x[k]
+        f_prev = f
+    return np.clip(b, 0.0, x)
+
+
+def lyne_hollick(q, alpha: float, n_passes: int = BFI_PASSES, n_reflect: int = BFI_REFLECT) -> np.ndarray:
+    """
+    Baseflow of one gap-free series by the Lyne–Hollick filter (Nathan and McMahon 1990; Ladson et al. 2013).
+
+    quickflow ``f_k = α f_{k−1} + (1 + α)/2 (y_k − y_{k−1})``, carried **unclipped** to the next step; baseflow
+    ``b_k = y_k − f_k`` if ``f_k > 0`` else ``y_k``, then clipped to ``[0, y_k]``. The passes alternate forward and
+    backward, each starting with quickflow equal to that pass's first input value, over the series padded with
+    ``n_reflect`` reflected values at each end (endpoint excluded), which are discarded afterwards.
+
+    Parameters
+    ----------
+    q : array-like
+        One gap-free series of flow, in any unit, normally daily means.
+    alpha : float
+        The filter parameter, in (0, 1). No default: the value is the caller's method choice.
+    n_passes, n_reflect : int
+        Ladson et al.'s standard is 3 passes and 30 reflected values.
+
+    Returns
+    -------
+    np.ndarray
+        Baseflow, the same length as ``q``.
+    """
+    q = np.asarray(q, dtype=float)
+    if q.ndim != 1 or not np.isfinite(q).all() or (q < 0).any():
+        raise ValueError('q must be a 1-D, finite, non-negative series without gaps')
+    if not 0.0 < alpha < 1.0:
+        raise ValueError(f'alpha must be in (0, 1), got {alpha}')
+    if len(q) <= n_reflect + 1:
+        raise ValueError(f'series of {len(q)} values is too short to reflect {n_reflect}')
+    x = np.concatenate([q[n_reflect:0:-1], q, q[-2:-n_reflect - 2:-1]])
+    for p in range(n_passes):
+        x = _one_pass(x, alpha) if p % 2 == 0 else _one_pass(x[::-1], alpha)[::-1]
+    return x[n_reflect:n_reflect + len(q)]
+
+
+def _day_offset(day_offset) -> np.timedelta64:
+    if not isinstance(day_offset, np.timedelta64) or np.datetime_data(day_offset.dtype)[0] == 'generic':
+        raise TypeError('day_offset must be a numpy timedelta64 with a unit, e.g. np.timedelta64(12, "h")')
+    off = day_offset.astype('timedelta64[m]')
+    if not -24 * 60 < int(off.astype(int)) < 24 * 60:
+        raise ValueError(f'day_offset must be within ±24 h, got {day_offset}')
+    return off
+
+
+def daily_means(times, q, valid, day_offset) -> tuple:
+    """
+    Daily mean flow on local days, from period-ending UTC hourly flow.
+
+    Each hour belongs to the local day that contains its start (UTC start + ``day_offset``). A day is valid only if
+    all 24 of its hours are valid and finite; any other day is NaN, so a day the record enters part-way is NaN.
+
+    Parameters
+    ----------
+    times : array-like of datetime64
+        Period-ending UTC hour labels, **contiguous** (one hour apart).
+    q : array-like
+        Hourly flow; may be NaN where ``valid`` is False.
+    valid : array-like of bool
+        Which hours count (the caller's quality rule).
+    day_offset : np.timedelta64
+        Local time minus UTC, e.g. ``np.timedelta64(12, 'h')`` for NZ standard time. Required, no default.
+
+    Returns
+    -------
+    (np.ndarray of datetime64[D], np.ndarray)
+        The local days, contiguous by construction, and their mean flow (NaN where invalid).
+    """
+    t = np.asarray(times).astype('datetime64[h]')
+    q = np.asarray(q, dtype=float)
+    valid = np.asarray(valid, bool)
+    if t.ndim != 1 or len(t) == 0 or q.shape != t.shape or valid.shape != t.shape:
+        raise ValueError('times, q and valid must be non-empty 1-D arrays of the same length')
+    if len(t) > 1 and not (np.diff(t) == HOUR).all():
+        raise ValueError('the hourly axis must be contiguous (one hour apart)')
+    ok = valid & np.isfinite(q)
+    if (q[ok] < 0).any():
+        raise ValueError(f'{int((q[ok] < 0).sum())} negative flows at valid hours')
+    day = (t - HOUR + _day_offset(day_offset)).astype('datetime64[D]')
+    days = np.arange(day[0], day[-1] + DAY)
+    idx = (day - days[0]).astype(int)
+    n_ok = np.bincount(idx, weights=ok.astype(float), minlength=len(days))
+    s = np.bincount(idx, weights=np.where(ok, q, 0.0), minlength=len(days))
+    return days, np.where(n_ok == 24, s / 24.0, np.nan)
+
+
+def flow_segments(valid, min_len: int) -> list:
+    """``(start, stop)`` index pairs of the runs of True that are at least ``min_len`` long."""
+    if int(min_len) != min_len or min_len < 1:
+        raise ValueError(f'min_len must be a positive integer, got {min_len}')
+    v = np.concatenate([[False], np.asarray(valid, bool), [False]]).astype(int)
+    d = np.diff(v)
+    starts, stops = np.flatnonzero(d == 1), np.flatnonzero(d == -1)
+    return [(int(a), int(b)) for a, b in zip(starts, stops) if b - a >= min_len]
+
+
+def water_year_of_days(days, start_month: int) -> np.ndarray:
+    """
+    Water year of each local calendar day: the day's own date decides, whatever the offset that made it.
+
+    Equal to ``water_year`` on the hour that starts at the day's midnight (labelled one hour later).
+    """
+    d = np.asarray(days).astype('datetime64[D]')
+    return water_year(d.astype('datetime64[h]') + HOUR, start_month)
+
+
+@dataclass(frozen=True)
+class BFIResult:
+    """
+    The baseflow index of one daily series.
+
+    ``bfi`` is NaN only with a ``reason``. ``per_year`` holds the water years whose days are at least
+    ``min_year_coverage`` used and number at least 365. ``used`` marks the days inside a filtered segment, and
+    ``baseflow`` is NaN outside them.
+    """
+    bfi: float
+    reason: str
+    per_year: dict
+    fraction_used: float
+    days_used: int
+    used: np.ndarray
+    baseflow: np.ndarray
+
+
+def bfi(days, qd, alpha: float, *, start_month: int, min_segment_days: int = 300,
+        min_year_coverage: float = 0.9) -> BFIResult:
+    """
+    Baseflow index over a daily record: the filter runs on each valid segment of at least ``min_segment_days``, and
+    both sums are taken over the days used, so a short fragment enters neither.
+
+    Parameters
+    ----------
+    days : array-like of datetime64[D]
+        Local calendar days, **one day apart** (``daily_means`` gives them).
+    qd : array-like
+        Daily mean flow; NaN marks an invalid day.
+    alpha : float
+        The Lyne–Hollick parameter. No default.
+    start_month : int
+        First month of the water year for ``per_year``.
+    min_segment_days : int
+        Shortest run of valid days that is filtered (the lab's method: 300).
+    min_year_coverage : float
+        Share of a water year's days that must be used for its own BFI.
+    """
+    days = np.asarray(days).astype('datetime64[D]')
+    qd = np.asarray(qd, dtype=float)
+    if days.ndim != 1 or len(days) == 0 or qd.shape != days.shape:
+        raise ValueError('days and qd must be non-empty 1-D arrays of the same length')
+    if len(days) > 1 and not (np.diff(days) == DAY).all():
+        raise ValueError('days must be contiguous (one day apart): an absent day would be filtered across')
+    if np.isinf(qd).any() or (qd[np.isfinite(qd)] < 0).any():
+        raise ValueError('qd must be finite and non-negative where it is not NaN')
+    if not 0 < min_year_coverage <= 1:
+        raise ValueError(f'min_year_coverage must be in (0, 1], got {min_year_coverage}')
+    used = np.zeros(len(qd), bool)
+    base = np.full(len(qd), np.nan)
+    for a, b in flow_segments(np.isfinite(qd), min_segment_days):
+        base[a:b] = lyne_hollick(qd[a:b], alpha)
+        used[a:b] = True
+    wy = water_year_of_days(days, start_month)
+    per_year = {}
+    for y in np.unique(wy):
+        m = wy == y
+        cov = used[m].sum() / m.sum()
+        if cov >= min_year_coverage and m.sum() >= 365:
+            per_year[int(y)] = float(np.nansum(base[m & used]) / np.nansum(qd[m & used]))
+    days_used = int(used.sum())
+    if days_used == 0:
+        value, reason = math.nan, f'no run of {min_segment_days} or more valid days'
+    elif not qd[used].sum() > 0:
+        value, reason = math.nan, 'zero flow over the days used'
+    else:
+        value, reason = float(base[used].sum() / qd[used].sum()), ''
+    return BFIResult(value, reason, per_year, float(used.mean()), days_used, used, base)
+
+
+@dataclass(frozen=True)
+class BFIPair:
+    """The BFI of a simulated and an observed series over the same days."""
+    sim: BFIResult
+    obs: BFIResult
+    days: np.ndarray
+
+
+def bfi_pair(times, sim, obs, valid, alpha: float, *, start_month: int, day_offset, min_segment_days: int = 300,
+             min_year_coverage: float = 0.9) -> BFIPair:
+    """
+    The BFI of simulated and observed hourly flow on the same days and segments.
+
+    One ``valid`` mask (normally observed flow's quality rule) selects the hours for **both** series, so a simulation,
+    which has no gaps, is filtered and summed over exactly the days the observations allow. A non-finite value of
+    either series at a valid hour raises, rather than silently invalidating a day for one series only.
+    """
+    sim = np.asarray(sim, dtype=float)
+    obs = np.asarray(obs, dtype=float)
+    valid = np.asarray(valid, bool)
+    if sim.shape != obs.shape or valid.shape != obs.shape:
+        raise ValueError('sim, obs and valid must have the same shape')
+    bad = valid & ~(np.isfinite(sim) & np.isfinite(obs))
+    if bad.any():
+        raise ValueError(f'{int(bad.sum())} valid hours have a non-finite sim or obs')
+    days, od = daily_means(times, obs, valid, day_offset)
+    _, sd = daily_means(times, sim, valid, day_offset)
+    kw = {'start_month': start_month, 'min_segment_days': min_segment_days, 'min_year_coverage': min_year_coverage}
+    ro, rs = bfi(days, od, alpha, **kw), bfi(days, sd, alpha, **kw)
+    if not np.array_equal(ro.used, rs.used):  # the pairing is the point; never report two different day sets
+        raise RuntimeError('sim and obs were filtered over different days')
+    return BFIPair(rs, ro, days)
