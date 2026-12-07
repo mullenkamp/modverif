@@ -9,6 +9,40 @@ on PyPI — a changelog that claims a release which is not installable is worse 
 Entries record *why* a change was made where the reason is not obvious from the name. Anything that
 can change a number a user has already published is called out explicitly.
 
+## [0.8.0] — unreleased
+
+The baseflow index and flow signatures, for thalweg's comparison report. **Purely additive:** nothing that shipped in
+0.7.0 changed behaviour; `stagegate` gains documentation only.
+
+### Added
+
+- **`modverif.flow`: the baseflow index** (`lyne_hollick`, `daily_means`, `flow_segments`, `water_year_of_days`,
+  `bfi`, `bfi_pair`). The Lyne–Hollick filter as Ladson et al. (2013) standardise it: three passes, negative quickflow
+  carried, 30 reflected values, filtered only on runs of valid days at least `min_segment_days` long. Moved from
+  wrf-model-eval's gorge-catchment lab, where it reproduced Ladson et al.'s worked example; the local-day offset, the
+  water-year month and the validity mask are now arguments, with no defaults for the offset or α.
+  - A day's water year is its local calendar date's, whatever the offset (the lab's rule was wrong west of Greenwich).
+  - `bfi_pair` filters simulated and observed flow over the same days, and refuses a non-finite value of either at a
+    valid hour rather than invalidating a day for one series only.
+  - A NaN BFI always carries a `reason`; a water year with no flow over its used days is in `per_year_dropped`, with
+    its reason, instead of `per_year`.
+- **`modverif.flowsig`:** FHV and FMS (Yilmaz, Gupta and Wagener 2008, Appendix A, checked against the paper), bias by
+  observed-flow decile, annual maxima, the top observed peaks, and the centre of timing (Stewart, Cayan and Dettinger
+  2005). Every result carries its counts, and every NaN a reason. Yilmaz's FLV is deliberately absent: it does not
+  change when a series is scaled, and `flowskill.beta_low` measures the low segment's volume instead.
+  - Annual maxima drop, and count, a year whose flood the gauge missed or whose observed or simulated maximum is the
+    edge of a flood in the neighbouring year; the lag is summarised only over years whose two maxima fall within the
+    window.
+  - A peak must top its whole window, every hour of which is valid, and rise from the hour before; `separation_h` may
+    not be shorter than `window_h`.
+  - The centre of timing takes its own year start, which should be the low-flow season, and lists the covered years it
+    leaves out (no flow in one series) with their reasons.
+
+### Documentation
+
+- **`stagegate`:** the outcome table for choosing between two stages that do not nest, including the trade-off row
+  ("confidently worse" both ways goes to a person, not to the tie rule).
+
 ## [0.7.0] — 2026-11-05
 
 The stage gate, built for thalweg's ladder of model stages. **Purely additive.**

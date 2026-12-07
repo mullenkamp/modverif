@@ -34,6 +34,22 @@ the directions are not exactly independent.
 **Seeds.** A stage's score is the mean over its calibration seeds, and the two stages may have different numbers of
 them. Seeds whose scores differ by more than
 ``seed_spread_limit`` send the stage to a person rather than widening the interval.
+
+**Alternatives, not additions.** To choose between two stages A and B where neither nests in the other, run
+``compare`` both ways (A as parent of B, and B as parent of A), with ``require_gain=True``, and read:
+
+    A→B                              B→A                              outcome
+    keep                             not keep                         B
+    not keep                         keep                             A
+    decide (either way)                                               a person decides
+    leave out, "confidently worse"   leave out, "confidently worse"   a trade-off: a person decides
+    leave out (any other reason)     leave out (any other reason)     a tie: the caller's declared tie rule
+
+"Not keep" in the first two rows is always "leave out": keep against decide does not occur. The trade-off row exists
+because "confidently worse" is checked before "helps": two stages that each beat the other by
+m or more at one end are both left out, which is not a tie. Under ``require_gain=False`` two equivalent stages give
+keep both ways; that is an equivalence question, not a choice between alternatives, and the table does not apply.
+No function implements the table yet: it waits for a caller that needs it.
 """
 import math
 from dataclasses import dataclass, field

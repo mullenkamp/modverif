@@ -86,6 +86,7 @@ nav:
         - Out-of-Sample Assessment: reference/crossval.md
         - Water-Balance Checks: reference/flow.md
         - Flow Skill Scores: reference/flowskill.md
+        - Flow Signatures: reference/flowsig.md
         - Stage Gate: reference/stagegate.md
         - API: reference/modverif.md
     - Changelog: changelog.md

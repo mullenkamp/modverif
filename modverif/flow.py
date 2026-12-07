@@ -601,7 +601,7 @@ def flow_segments(valid, min_len: int) -> list:
     v = np.concatenate([[False], np.asarray(valid, bool), [False]]).astype(int)
     d = np.diff(v)
     starts, stops = np.flatnonzero(d == 1), np.flatnonzero(d == -1)
-    return [(int(a), int(b)) for a, b in zip(starts, stops) if b - a >= min_len]
+    return [(int(a), int(b)) for a, b in zip(starts, stops, strict=True) if b - a >= min_len]
 
 
 def water_year_of_days(days, start_month: int) -> np.ndarray:
@@ -614,18 +614,21 @@ def water_year_of_days(days, start_month: int) -> np.ndarray:
     return water_year(d.astype('datetime64[h]') + HOUR, start_month)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)  # array fields: compared by identity, never elementwise
 class BFIResult:
     """
     The baseflow index of one daily series.
 
     ``bfi`` is NaN only with a ``reason``. ``per_year`` holds the water years whose days are at least
-    ``min_year_coverage`` used and number at least 365. ``used`` marks the days inside a filtered segment, and
+    ``min_year_coverage`` used and number at least 365; a year that qualifies but has no flow over its used days is in
+    ``per_year_dropped`` with the reason instead. ``fraction_used`` is over every day passed in, so a caller that passes
+    a longer axis than it means should read ``days_used``. ``used`` marks the days inside a filtered segment, and
     ``baseflow`` is NaN outside them.
     """
     bfi: float
     reason: str
     per_year: dict
+    per_year_dropped: dict
     fraction_used: float
     days_used: int
     used: np.ndarray
@@ -663,18 +666,25 @@ def bfi(days, qd, alpha: float, *, start_month: int, min_segment_days: int = 300
         raise ValueError('qd must be finite and non-negative where it is not NaN')
     if not 0 < min_year_coverage <= 1:
         raise ValueError(f'min_year_coverage must be in (0, 1], got {min_year_coverage}')
+    if int(min_segment_days) != min_segment_days or min_segment_days < BFI_REFLECT + 2:
+        raise ValueError(f'min_segment_days must be a whole number of at least {BFI_REFLECT + 2} (the filter reflects '
+                         f'{BFI_REFLECT} values at each end), got {min_segment_days}')
     used = np.zeros(len(qd), bool)
     base = np.full(len(qd), np.nan)
     for a, b in flow_segments(np.isfinite(qd), min_segment_days):
         base[a:b] = lyne_hollick(qd[a:b], alpha)
         used[a:b] = True
     wy = water_year_of_days(days, start_month)
-    per_year = {}
+    per_year, per_year_dropped = {}, {}
     for y in np.unique(wy):
         m = wy == y
         cov = used[m].sum() / m.sum()
         if cov >= min_year_coverage and m.sum() >= 365:
-            per_year[int(y)] = float(np.nansum(base[m & used]) / np.nansum(qd[m & used]))
+            flow_sum = np.nansum(qd[m & used])
+            if flow_sum > 0:
+                per_year[int(y)] = float(np.nansum(base[m & used]) / flow_sum)
+            else:
+                per_year_dropped[int(y)] = 'zero flow over the days used'
     days_used = int(used.sum())
     if days_used == 0:
         value, reason = math.nan, f'no run of {min_segment_days} or more valid days'
@@ -682,10 +692,10 @@ def bfi(days, qd, alpha: float, *, start_month: int, min_segment_days: int = 300
         value, reason = math.nan, 'zero flow over the days used'
     else:
         value, reason = float(base[used].sum() / qd[used].sum()), ''
-    return BFIResult(value, reason, per_year, float(used.mean()), days_used, used, base)
+    return BFIResult(value, reason, per_year, per_year_dropped, float(used.mean()), days_used, used, base)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class BFIPair:
     """The BFI of a simulated and an observed series over the same days."""
     sim: BFIResult

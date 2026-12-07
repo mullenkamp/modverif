@@ -27,16 +27,20 @@ value at a valid hour raises.
   order) and cut into ten bins, lowest first. For each, (Σsim − Σobs)/Σobs. This is **conditioned on obs**: a pure
   timing error, with no volume error, reads as a negative bias in the top decile.
 - **Annual maxima:** in each water year whose valid-hour coverage reaches ``min_coverage``, the observed and simulated
-  maxima. A year is dropped, and counted, when its observed maximum has an invalid hour within ±``window_h`` (a flood
-  the gauge did not record, whose edge would stand in for it) or is not the largest observed flow within ±``window_h``
-  (the rising edge of a flood that peaks in the next year). The ratio compares sizes whatever the events; the lag is
-  summarised only over the years whose two maxima fall within ±``window_h`` of each other, because a lag between two
-  different storms is not a timing error.
+  maxima. A year is dropped, and counted, when its observed maximum has an invalid hour (or the record's edge) within
+  ±``window_h`` (a flood the gauge did not record, whose edge would stand in for it), or when either series' maximum
+  is not that series' largest flow within ±``window_h`` (the edge of a flood that peaks in the neighbouring year). The
+  ratio compares sizes over every kept year, whatever the events; the lag is summarised only over the years whose two
+  maxima fall within ±``window_h`` of each other (inclusive: sim's maximum is searched over the whole year, so a lag
+  of exactly ``window_h`` is a measured lag), because a lag between two different storms is not a timing error.
+  Two limits: a flat crest of exactly equal values on both sides of the boundary is kept in both years, and a flood
+  that falls wholly inside an outage leaves no trace (the year is kept on its largest recorded event).
 - **Top-N peaks:** an observed peak is an hour that is the largest observed flow within ±``window_h``, with every hour
   of that window valid, and higher than the hour before it (so a flat stretch is no peak, and a flat crest counts once,
-  at its first hour). Peaks are taken greedily, highest first, each at least ``separation_h`` hours from those
-  already taken. Sim's largest flow within ±``window_h`` gives a ratio and a lag; a lag at the window's edge means no
-  simulated peak was found there, so that peak is "unmatched" and left out of both medians.
+  at its first hour). Peaks are taken greedily, highest first (equal flows in time order), each at least
+  ``separation_h`` hours from those already taken; ``separation_h`` may not be shorter than ``window_h``. Sim's
+  largest flow within ±``window_h`` gives a ratio and a lag; a lag at either edge of the window (exclusive: the search
+  stopped there) means no simulated peak was found, so that peak is "unmatched" and left out of both medians.
 - **Centre of timing:** the flow-weighted mean time of each covered year (CT = Σtq/Σq), in days from the year's start,
   for sim and obs on the same valid hours; summarised as the median of CT(sim) − CT(obs), positive when sim is later.
   ``start_month`` should be the gauge's low-flow season (Stewart et al. used 1 October in western North America): a
@@ -184,25 +188,34 @@ def annual_maxima(times, sim, obs, valid, *, start_month: int, min_coverage: flo
     wy = flow.water_year(t, start_month)
     counted = flow.counted_years(flow.coverage(t, valid, start_month), min_coverage)
     ok = _window_ok(valid, w)
-    local_max = maximum_filter1d(np.where(valid, obs, -np.inf), size=2 * w + 1, mode='constant', cval=-np.inf)
+    obs_local = maximum_filter1d(np.where(valid, obs, -np.inf), size=2 * w + 1, mode='constant', cval=-np.inf)
+    sim_local = maximum_filter1d(np.where(valid, sim, -np.inf), size=2 * w + 1, mode='constant', cval=-np.inf)
     rows, dropped = [], []
     for y in counted:
         m = valid & (wy == y)
         io = int(np.argmax(np.where(m, obs, -np.inf)))
-        if not ok[io]:
-            dropped.append((int(y), f'an invalid hour within ±{w} h of the observed maximum'))
-            continue
-        if obs[io] < local_max[io]:
-            dropped.append((int(y), 'the observed maximum is the edge of a larger flood in the next or previous year'))
-            continue
+        js = int(np.argmax(np.where(m, sim, -np.inf)))
         if not obs[io] > 0:
             dropped.append((int(y), 'no observed flow'))
             continue
-        js = int(np.argmax(np.where(m, sim, -np.inf)))
+        if not ok[io]:
+            dropped.append((int(y), f'an invalid hour, or the record\'s edge, within ±{w} h of the observed maximum'))
+            continue
+        if obs[io] < obs_local[io]:
+            dropped.append((int(y), 'the observed maximum is the edge of a larger flood in the next or previous year'))
+            continue
+        if sim[js] < sim_local[js]:  # the same rule for sim, so its "maximum" is never a neighbouring flood's limb
+            dropped.append((int(y), 'the simulated maximum is the edge of a larger flood in the next or previous year'))
+            continue
         lag = js - io
         rows.append((int(y), float(obs[io]), float(sim[js]), float(sim[js] / obs[io]), int(lag), abs(lag) <= w))
     matched = [r[4] for r in rows if r[5]]
-    reason = '' if rows else ('no covered water year' if not counted else 'every covered year was dropped')
+    if not rows:
+        reason = 'no covered water year' if not counted else 'every covered year was dropped'
+    elif not matched:
+        reason = f'no year\'s simulated maximum falls within ±{w} h of the observed one, so no lag is summarised'
+    else:
+        reason = ''
     return AnnualMaxima(tuple(rows), tuple(dropped), len(counted), _median([r[3] for r in rows]),
                         len(matched) / len(rows) if rows else math.nan, _median(matched), reason)
 
@@ -225,6 +238,8 @@ def top_peaks(times, sim, obs, valid, *, n: int, separation_h: int, window_h: in
     sim, obs, valid, t = _check(sim, obs, valid, times)
     w = _check_window(window_h)
     sep = _check_window(separation_h, 'separation_h')
+    if sep < w:
+        raise ValueError(f'separation_h ({sep}) must be at least window_h ({w}), or a ragged crest counts twice')
     if int(n) != n or n < 1:
         raise ValueError(f'n must be a positive integer, got {n}')
     local_max = maximum_filter1d(np.where(valid, obs, -np.inf), size=2 * w + 1, mode='constant', cval=-np.inf)
@@ -244,15 +259,21 @@ def top_peaks(times, sim, obs, valid, *, n: int, separation_h: int, window_h: in
         rows.append((str(t[i]), float(obs[i]), float(sim[j]), float(sim[j] / obs[i]) if obs[i] > 0 else math.nan,
                      int(lag), abs(lag) < w))
     matched = [r for r in rows if r[5]]
-    reason = '' if len(rows) == n else f'only {len(rows)} of {n} peaks qualify'
+    reasons = [] if len(rows) == n else [f'only {len(rows)} of {n} peaks qualify']
+    if rows and not matched:
+        reasons.append(f'no simulated peak within ±{w} h of any observed peak, so the medians are undefined')
     return Peaks(tuple(rows), _median([r[3] for r in matched]), _median([r[4] for r in matched]),
-                 len(rows) - len(matched), reason)
+                 len(rows) - len(matched), '; '.join(reasons))
 
 
 @dataclass(frozen=True)
 class Timing:
-    """Per year ``(year, ct_obs_days, ct_sim_days)``; the median of CT(sim) − CT(obs) in days; the years used."""
+    """
+    Per year ``(year, ct_obs_days, ct_sim_days)``; covered years left out, as ``(year, reason)``; the median of
+    CT(sim) − CT(obs) in days; the years used.
+    """
     years: tuple
+    dropped: tuple
     median_diff_days: float
     n_years: int
     reason: str = ''
@@ -263,14 +284,18 @@ def centre_of_timing(times, sim, obs, valid, *, start_month: int, min_coverage: 
     sim, obs, valid, t = _check(sim, obs, valid, times)
     wy = flow.water_year(t, start_month)
     counted = flow.counted_years(flow.coverage(t, valid, start_month), min_coverage)
-    rows = []
+    rows, dropped = [], []
     for y in counted:
         m = valid & (wy == y)
         start = np.datetime64(f'{y:04d}-{start_month:02d}-01T00', 'h')
         tt = ((t[m] - HOUR - start) / HOUR + 0.5) / 24.0  # each hour's midpoint, in days from the year's start
         so, ss = obs[m].sum(), sim[m].sum()
-        if so > 0 and ss > 0:
+        if not so > 0:
+            dropped.append((int(y), 'no observed flow'))
+        elif not ss > 0:
+            dropped.append((int(y), 'no simulated flow'))
+        else:
             rows.append((int(y), float((tt * obs[m]).sum() / so), float((tt * sim[m]).sum() / ss)))
     diffs = [r[2] - r[1] for r in rows]
     reason = '' if rows else ('no covered year' if not counted else 'no covered year has flow in both series')
-    return Timing(tuple(rows), _median(diffs), len(rows), reason)
+    return Timing(tuple(rows), tuple(dropped), _median(diffs), len(rows), reason)

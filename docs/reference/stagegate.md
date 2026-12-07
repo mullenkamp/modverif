@@ -19,6 +19,23 @@ thalweg's ladder of model stages, but model-agnostic: the inputs are plain array
 - **leave out, "could not tell":** no clear gain, but a gain of m/2 is still possible. A longer record or a less
   inconsistent effect could change this.
 
+## Choosing between two alternatives
+
+When neither stage nests in the other, run `compare` both ways with `require_gain=True` and read:
+
+| A→B | B→A | outcome |
+|---|---|---|
+| keep | not keep | B |
+| not keep | keep | A |
+| decide (either way) | | a person decides |
+| leave out, "confidently worse" | leave out, "confidently worse" | a trade-off: a person decides |
+| leave out (any other reason) | leave out (any other reason) | a tie: the caller's declared tie rule |
+
+"Not keep" in the first two rows is always "leave out": keep against decide does not occur. "Confidently worse" is
+checked before "helps", so two stages that each beat the other by m or more at one end are both
+left out: that is a trade-off, not a tie. Under `require_gain=False`, two equivalent stages give keep both ways, which is
+an equivalence question, so the table does not apply.
+
 ## API
 
 ::: modverif.stagegate

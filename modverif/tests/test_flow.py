@@ -1,6 +1,8 @@
 """
 Tests for modverif.flow, written failure-case first: each test names the defect it exists to catch.
 """
+import warnings
+
 import numpy as np
 import pytest
 
@@ -430,8 +432,8 @@ LADSON_FLOW = np.array([5, 7, 108, 117, 57, 36, 26, 95, 1169, 308, 144, 89, 62, 
 LADSON_BASEFLOW = np.array([5, 7, 22.1, 23.2, 24.1, 24.6, 24.7, 25.3, 26.4, 27.5, 28.5, 29.5, 30.4, 30.9, 31.1, 31.2,
                             31.7, 32.6, 33.6, 34.6, 35.5, 36.4, 37.3, 38.1, 38.9, 39.6, 40.3, 41.0, 41.7, 42.3, 42.8,
                             43.4, 43.9, 44.3, 44.8, 45.2, 45.6, 46.0, 46.3, 46.6, 46.9, 47.2, 47.3, 47.5, 47.6, 47.7,
-                            47.3, 44.8, 42.1, 39.4, 37.3, 35.9, 34.8, 33.8, 33.0, 32.6, 32.4, 30, 26, 24, 24, 22, 21, 20,
-                            19, 18, 18])
+                            47.3, 44.8, 42.1, 39.4, 37.3, 35.9, 34.8, 33.8, 33.0, 32.6, 32.4, 30, 26, 24, 24, 22, 21,
+                            20, 19, 18, 18])
 LADSON_TABLE5 = {0.925: 0.39, 0.980: 0.20, 0.987: 0.12}  # BFI to two decimals
 NZST = np.timedelta64(12, 'h')
 
@@ -473,20 +475,20 @@ def _nzst_case():
 def test_daily_means_uses_the_local_day_boundary():
     t, q = _nzst_case()
     d, qd = flow.daily_means(t, q, np.ones(len(t), bool), NZST)
-    assert dict(zip(d.astype(str), qd))['2001-01-02'] == 7.0
+    assert dict(zip(d.astype(str), qd, strict=True))['2001-01-02'] == 7.0
 
 
 def test_daily_means_invalidates_a_day_with_one_invalid_hour():
     t, q = _nzst_case()
     valid = t != np.datetime64('2001-01-03T05', 'h')  # one hour inside 2001-01-03 NZST
     d, qd = flow.daily_means(t, q, valid, NZST)
-    assert np.isnan(dict(zip(d.astype(str), qd))['2001-01-03'])
+    assert np.isnan(dict(zip(d.astype(str), qd, strict=True))['2001-01-03'])
 
 
 def test_daily_means_invalidates_the_day_the_record_enters_part_way():
     t, q = _nzst_case()
     d, qd = flow.daily_means(t, q, np.ones(len(t), bool), NZST)
-    assert np.isnan(dict(zip(d.astype(str), qd))['2001-01-01'])
+    assert np.isnan(dict(zip(d.astype(str), qd, strict=True))['2001-01-01'])
 
 
 def test_daily_means_refuses_a_gapped_axis_a_negative_valid_flow_and_an_offset_without_a_unit():
@@ -558,6 +560,33 @@ def test_bfi_per_year_coverage_threshold_is_0_9(gap, reported):
     assert (2000 in r.per_year) is reported and 2001 in r.per_year
 
 
+def test_bfi_per_year_coverage_at_exactly_the_threshold_counts():
+    # water year 2001 is exactly 292 of 365 days used (0.8): it is reported at min_year_coverage 0.8
+    qd = _wavy(1095)
+    qd[365:438] = np.nan
+    r = flow.bfi(_days('2000-12-01', 1095), qd, 0.925, start_month=12, min_year_coverage=0.8)
+    assert r.used[438:730].sum() == 292 and 2001 in r.per_year
+
+
+def test_bfi_drops_a_zero_flow_year_with_a_reason_and_no_warning():
+    qd = _wavy(1095)
+    qd[365:730] = 0.0
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        r = flow.bfi(_days('2000-12-01', 1095), qd, 0.925, start_month=12)
+    assert 2001 not in r.per_year and r.per_year_dropped[2001] and sorted(r.per_year) == [2000, 2002]
+
+
+def test_bfi_refuses_a_minimum_segment_the_filter_cannot_reflect():
+    with pytest.raises(ValueError, match='min_segment_days'):
+        flow.bfi(_days('2000-12-01', 400), _wavy(400), 0.925, start_month=12, min_segment_days=31)
+
+
+def test_bfi_results_can_be_compared_without_raising():
+    r = flow.bfi(_days('2000-12-01', 400), _wavy(400), 0.925, start_month=12)
+    assert r == r and r != flow.bfi(_days('2000-12-01', 400), _wavy(400), 0.925, start_month=12)  # identity
+
+
 def test_bfi_per_year_coverage_counts_used_days_not_valid_days():
     # water year 2000 has 363 valid days (0.995) but only 302 used (0.83): a 61-day fragment is valid and unfiltered
     qd = _wavy(1095)
@@ -624,6 +653,15 @@ def test_bfi_pair_filters_sim_over_the_days_obs_allows():
     assert p.sim.bfi == flow.bfi(days, sd, 0.925, start_month=12).bfi
     unmasked = flow.bfi(days, flow.daily_means(t, sim, np.ones(len(t), bool), NZST)[1], 0.925, start_month=12)
     assert unmasked.bfi != p.sim.bfi  # the case can tell a sim that ignores the mask
+
+
+def test_bfi_pair_masks_by_valid_not_by_the_observations_own_gaps():
+    # as the producer gives it: obs is finite at invalid hours (another half, a sub-rank reading)
+    t, sim, obs, valid = _hourly_pair()
+    finite_obs = np.where(valid, obs, 1e3)
+    a = flow.bfi_pair(t, sim, obs, valid, 0.925, start_month=12, day_offset=NZST)
+    b = flow.bfi_pair(t, sim, finite_obs, valid, 0.925, start_month=12, day_offset=NZST)
+    assert (a.obs.bfi, a.sim.bfi) == (b.obs.bfi, b.sim.bfi) and np.array_equal(a.obs.used, b.obs.used)
 
 
 def test_bfi_pair_refuses_a_non_finite_value_at_a_valid_hour():

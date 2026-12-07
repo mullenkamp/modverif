@@ -165,7 +165,7 @@ FLOODS = (2000, 11000, 20000)  # hour index of each year's flood crest (Feb-Mar)
 
 def three_years(peaks=(100.0, 80.0, 60.0)):
     obs = np.ones(N3)
-    for at, p in zip(FLOODS, peaks):
+    for at, p in zip(FLOODS, peaks, strict=True):
         obs += pulse(N3, at, p, 6.0)
     return obs
 
@@ -209,8 +209,37 @@ def test_annual_maxima_drop_the_rising_edge_of_a_flood_in_the_next_year():
     boundary = 8760 - 1  # the last hour of water year 2000 (index of the label 2001-12-01T00 is 8759)
     obs += pulse(N3, boundary + 3, 100.0, 6.0)  # crest 3 h into 2001, rising edge (about 88) ends 2000
     r = flowsig.annual_maxima(T3, obs, obs, np.ones(N3, bool), **AM)
-    assert [d[0] for d in r.dropped] == [2000] and 'edge' in r.dropped[0][1]
+    assert [d[0] for d in r.dropped] == [2000] and 'observed maximum is the edge' in r.dropped[0][1]
     assert r.years[0][0] == 2001 and r.years[0][1] == pytest.approx(obs.max())
+
+
+def test_annual_maxima_drop_a_year_whose_simulated_maximum_is_the_edge_of_the_next_years_flood():
+    obs = three_years(peaks=(0.0, 80.0, 60.0))
+    obs += pulse(N3, 8759 - 3, 200.0, 6.0)  # obs crests 3 h before the end of water year 2000; sim 5 h later
+    r = flowsig.annual_maxima(T3, shifted(obs, 5), obs, np.ones(N3, bool), **AM)
+    assert 2000 in [d[0] for d in r.dropped] and 'simulated' in dict(r.dropped)[2000]
+    assert 2000 not in [row[0] for row in r.years]
+
+
+def test_annual_maxima_count_a_lag_of_exactly_the_window_as_matched():
+    obs = three_years()
+    r = flowsig.annual_maxima(T3, shifted(obs, 24), obs, np.ones(N3, bool), **AM)
+    assert all(row[5] for row in r.years) and r.median_lag_h == 24
+
+
+def test_annual_maxima_give_a_reason_when_no_year_matched():
+    obs = three_years()
+    r = flowsig.annual_maxima(T3, shifted(obs, 30), obs, np.ones(N3, bool), **AM)
+    assert r.years and math.isnan(r.median_lag_h) and r.reason
+    assert r.median_ratio == pytest.approx(1.0)  # the sizes still compare: the ratio is over every kept year
+
+
+def test_annual_maxima_give_a_reason_for_a_year_without_observed_flow():
+    obs = three_years()
+    wy = flow.water_year(T3, 12)
+    obs[wy == 2001] = 0.0
+    r = flowsig.annual_maxima(T3, obs + 1.0, obs, np.ones(N3, bool), **AM)
+    assert dict(r.dropped)[2001] == 'no observed flow'
 
 
 def test_annual_maxima_count_only_covered_years():
@@ -266,7 +295,7 @@ def test_a_peak_must_top_its_whole_window():
     n = 400
     obs = np.ones(n)
     obs[100], obs[124] = 50.0, 60.0  # 50 is exactly window_h from a larger value, so it is not a peak
-    r = flowsig.top_peaks(axis(n), obs, obs, np.ones(n, bool), n=2, separation_h=1, window_h=24)
+    r = flowsig.top_peaks(axis(n), obs, obs, np.ones(n, bool), n=2, separation_h=24, window_h=24)
     assert [p[1] for p in r.peaks] == [60.0]
 
 
@@ -282,10 +311,39 @@ def test_a_flat_stretch_is_no_peak_and_a_record_shorter_than_the_window_has_none
     n = 400
     obs = np.ones(n)
     obs[200:206] = 30.0  # a flat crest: one peak, at its first hour
-    r = flowsig.top_peaks(axis(n), obs, obs, np.ones(n, bool), n=3, separation_h=1, window_h=24)
+    r = flowsig.top_peaks(axis(n), obs, obs, np.ones(n, bool), n=3, separation_h=24, window_h=24)
     assert [(p[0], p[1]) for p in r.peaks] == [(str(axis(n)[200]), 30.0)]
-    short = flowsig.top_peaks(axis(30), np.ones(30), np.ones(30), np.ones(30, bool), n=1, separation_h=1, window_h=24)
+    short = flowsig.top_peaks(axis(30), np.ones(30), np.ones(30), np.ones(30, bool), n=1, separation_h=24, window_h=24)
     assert not short.peaks and short.reason
+
+
+def test_peaks_take_only_the_top_n():
+    n = 4000
+    obs = np.ones(n) + sum(pulse(n, at, p, 5.0) for at, p in ((500, 50.0), (1200, 20.0), (2000, 40.0), (3000, 30.0)))
+    r = flowsig.top_peaks(axis(n), obs, obs, np.ones(n, bool), **PK)
+    assert [p[1] for p in r.peaks] == pytest.approx([51.0, 41.0, 31.0]) and not r.reason
+
+
+def test_a_response_at_the_windows_early_edge_is_unmatched():
+    t, obs = three_events()
+    sim = obs.copy()
+    sim[1500 - 24] = 100.0
+    r = flowsig.top_peaks(t, sim, obs, np.ones(len(obs), bool), **PK)
+    assert r.peaks[1][4] == -24 and r.peaks[1][5] is False and r.n_unmatched == 1
+
+
+def test_peaks_give_a_reason_when_none_is_matched_and_skip_the_records_edges():
+    t, obs = three_events()
+    obs = obs + pulse(len(obs), 10, 90.0, 2.0) + pulse(len(obs), len(obs) - 10, 80.0, 2.0)  # within w of each end
+    r = flowsig.top_peaks(t, shifted(obs, 30), obs, np.ones(len(obs), bool), **PK)
+    assert [p[1] for p in r.peaks] == pytest.approx([51.0, 41.0, 31.0])
+    assert r.n_unmatched == 3 and math.isnan(r.median_ratio) and r.reason
+
+
+def test_peaks_refuse_a_separation_shorter_than_the_window():
+    t, obs = three_events()
+    with pytest.raises(ValueError, match='separation_h'):
+        flowsig.top_peaks(t, obs, obs, np.ones(len(obs), bool), n=3, separation_h=12, window_h=24)
 
 
 def test_peaks_are_separated():
@@ -305,11 +363,13 @@ def test_no_signature_reads_sim_at_an_invalid_hour():
     valid[5000:5100] = False
     valid[16000:16050] = False
     noisy = np.where(valid, sim, 1e5)
+    noisy_obs = np.where(valid, obs, 1e5)  # obs too: the producer's obs is finite at many invalid hours
     for f, kw in ((flowsig.annual_maxima, AM), (flowsig.top_peaks, PK),
                   (flowsig.centre_of_timing, {'start_month': 6, 'min_coverage': 0.8})):
-        assert f(T3, noisy, obs, valid, **kw) == f(T3, sim, obs, valid, **kw), f.__name__
+        clean = f(T3, sim, obs, valid, **kw)
+        assert f(T3, noisy, obs, valid, **kw) == clean and f(T3, sim, noisy_obs, valid, **kw) == clean, f.__name__
     for f in (flowsig.fhv, flowsig.fms, flowsig.decile_bias):
-        assert f(noisy, obs, valid) == f(sim, obs, valid), f.__name__
+        assert f(noisy, obs, valid) == f(sim, obs, valid) == f(sim, noisy_obs, valid), f.__name__
 
 
 # --- centre of timing ---------------------------------------------------------------------------
@@ -320,6 +380,20 @@ def test_centre_of_timing_of_a_constant_flow_is_mid_year():
     r = flowsig.centre_of_timing(t, np.ones(len(t)), np.ones(len(t)), np.ones(len(t), bool), start_month=6,
                                  min_coverage=0.9)
     assert r.years == ((2001, 182.5, 182.5),) and r.median_diff_days == 0.0
+
+
+def test_centre_of_timing_counts_only_covered_years_and_records_a_year_without_flow():
+    t = axis(3 * 8760, start='2001-06-01T00')
+    n = len(t)
+    obs = 1.0 + pulse(n, 4000, 20.0, 48.0) + pulse(n, 12760, 20.0, 48.0) + pulse(n, 21520, 20.0, 48.0)
+    valid = np.ones(n, bool)
+    valid[100:3000] = False  # water year 2001 is 67 % covered
+    sim = obs.copy()
+    wy = flow.water_year(t, 6)
+    sim[wy == 2003] = 0.0  # a model that is dry through 2003
+    r = flowsig.centre_of_timing(t, sim, obs, valid, start_month=6, min_coverage=0.8)
+    assert [y[0] for y in r.years] == [2002] and r.n_years == 1
+    assert dict(r.dropped)[2003] and 2001 not in dict(r.dropped)  # not covered is not counted at all
 
 
 def test_a_delay_reads_as_later_when_the_year_starts_at_low_flow():
