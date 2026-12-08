@@ -12,7 +12,7 @@
 
 ---
 
-A Python package for evaluating multidimensional model output, following [MET/METplus](https://dtcenter.org/community-code/model-evaluation-tools-met) standards for meteorological verification. All data I/O uses the [cfdb](https://github.com/mullenkamp/cfdb) format.
+A Python package for evaluating multidimensional model output, following [MET/METplus](https://dtcenter.org/community-code/model-evaluation-tools-met) standards for meteorological verification. All gridded and station data I/O uses the [cfdb](https://github.com/mullenkamp/cfdb) format.
 
 ## Features
 
@@ -48,6 +48,16 @@ Track cyclones independently in two datasets and compare:
 - Works on projected model grids (`y`/`x` + CRS), not just lat/lon
 - Depth bias, timing offset and track separation, each track compared at its own minimum
 - Per-variable metrics within the cyclone region
+
+### River Flow
+
+Score and diagnose simulated river flow against a gauge. These modules take plain NumPy arrays rather than cfdb datasets:
+
+- **Water balance** (`modverif.flow`): water years, coverage, annual volumes, the implied precipitation multiplier, and Pettitt step tests
+- **Baseflow index** (`modverif.flow`): the Lyne–Hollick filter (as Ladson et al. 2013 standardise it) on simulated and observed flow over the same days
+- **Skill scores** (`modverif.flowskill`): KGE′, a low-flow score, and a day-of-year climatology benchmark
+- **Flow signatures** (`modverif.flowsig`): FHV and FMS (Yilmaz et al. 2008), bias by observed-flow decile, annual maxima, peaks, and the centre of timing (Stewart et al. 2005)
+- **Stage gate** (`modverif.stagegate`): a jackknife interval across water years and a three-verdict rule that decide whether a change to a flow model is kept
 
 ### Verification Plots
 

@@ -84,7 +84,7 @@ nav:
         - Point-to-Grid Matching: reference/match.md
         - Resampling Inference: reference/stats.md
         - Out-of-Sample Assessment: reference/crossval.md
-        - Water-Balance Checks: reference/flow.md
+        - Water Balance and Baseflow: reference/flow.md
         - Flow Skill Scores: reference/flowskill.md
         - Flow Signatures: reference/flowsig.md
         - Stage Gate: reference/stagegate.md

@@ -9,7 +9,7 @@ on PyPI — a changelog that claims a release which is not installable is worse 
 Entries record *why* a change was made where the reason is not obvious from the name. Anything that
 can change a number a user has already published is called out explicitly.
 
-## [0.8.0] — unreleased
+## [0.8.0] — 2026-12-08
 
 The baseflow index and flow signatures, for thalweg's comparison report. **Purely additive:** nothing that shipped in
 0.7.0 changed behaviour; `stagegate` gains documentation only.

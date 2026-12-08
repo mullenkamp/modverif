@@ -1,4 +1,4 @@
-# Water-Balance Checks
+# Water Balance and Baseflow
 
 Water years, coverage, annual volumes and the step tests behind thalweg's step-0 water-balance gate. Also the baseflow
 index: the Lyne–Hollick filter as Ladson et al. (2013) standardise it (`lyne_hollick`, `daily_means`, `bfi`), and
