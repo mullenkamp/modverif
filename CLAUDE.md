@@ -60,6 +60,10 @@ before "tidying".
 - `conda/meta.yaml` — Conda package recipe.
 - `plans/` — Feature plans and TODO lists.
 
+**Adding a verification method** (its name, the reference test that earns a published name, and whether to implement,
+depend or point elsewhere): `docs/development.md`, "Adding a verification method". Small scores checkable against a
+reference are owned here; a reference test reads frozen values (`modverif/tests/reference/`) and never skips.
+
 ## Key Dependencies
 
 - `cfdb` — CF-conventions database for data I/O

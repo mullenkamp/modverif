@@ -1,12 +1,16 @@
 """
 Tests for modverif.flow, written failure-case first: each test names the defect it exists to catch.
 """
+import json
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 from modverif import flow
+
+PETTITT_REFERENCE = Path(__file__).parent / 'reference' / 'pettitt_pyhomogeneity.json'
 
 
 def hours(start, end):
@@ -215,15 +219,15 @@ def test_pettitt_permutation_size_is_near_nominal():
 
 
 def test_pettitt_matches_pyhomogeneity():
-    pyh = pytest.importorskip('pyhomogeneity')
-    rng = np.random.default_rng(5)
-    for _ in range(50):
-        x = rng.normal(size=34)
-        x[rng.integers(5, 29):] += rng.normal(0, 1)
-        ours = flow.pettitt(x, np.arange(34), n_perm=99, rng=rng)
-        theirs = pyh.pettitt_test(x)
-        assert ours.K == pytest.approx(theirs.U)
-        assert ours.change == theirs.cp  # pyhomogeneity's cp is the first index after the change
+    # Frozen reference values, so this never skips (it did, as a live importorskip, wherever the dev group was not
+    # installed, CI included). Regenerate with reference/make_pettitt_reference.py.
+    ref = json.loads(PETTITT_REFERENCE.read_text())
+    assert ref['source'].startswith('pyhomogeneity') and len(ref['cases']) == 50
+    for case in ref['cases']:
+        x = np.array(case['x'])
+        ours = flow.pettitt(x, np.arange(len(x)), n_perm=9, rng=np.random.default_rng(0))
+        assert ours.K == pytest.approx(case['U'])
+        assert ours.change == case['cp']  # pyhomogeneity's cp is the first index after the change
 
 
 # --- regional series and common step ------------------------------------------------------------

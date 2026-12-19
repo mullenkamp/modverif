@@ -38,8 +38,8 @@ dev = [
   "ruff",
   "pytest",
   "pytest-cov",
-  # Second route for modverif.flow.pettitt (tests only; MIT).
-  "pyhomogeneity",
+  # pyhomogeneity (MIT), the second route for modverif.flow.pettitt, is NOT a dependency: its values are frozen in
+  # modverif/tests/reference/, and the script there pins its own version (docs/development.md).
 ]
 
 

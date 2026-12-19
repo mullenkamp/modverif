@@ -9,6 +9,21 @@ on PyPI — a changelog that claims a release which is not installable is worse 
 Entries record *why* a change was made where the reason is not obvious from the name. Anything that
 can change a number a user has already published is called out explicitly.
 
+## [Unreleased]
+
+No importable change; nothing that can change a published number.
+
+### Documentation
+
+- **`docs/development.md`, "Adding a verification method":** when a method takes the literature's name, how a published name
+  is earned by a reference test, and when modverif owns the code, depends on an outside package, or only points to one.
+
+### Tests
+
+- **`test_pettitt_matches_pyhomogeneity` reads frozen reference values** instead of importing pyhomogeneity. The values and
+  the script that generated them are in `modverif/tests/reference/`. It had been a live `importorskip`, so it skipped wherever the `dev`
+  group was not installed, CI included. pyhomogeneity is no longer a `dev` dependency.
+
 ## [0.8.0] — 2026-12-08
 
 The baseflow index and flow signatures, for thalweg's comparison report. **Purely additive:** nothing that shipped in
