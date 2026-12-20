@@ -12,20 +12,28 @@ The ones that matter defend the null benchmark, because it is the only thing sta
   reordering the draws changes every downstream number while looking like a speed-up, and neither is
   visible to a test that only counts draws or compares a run against itself.
 """
+import json
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 from modverif.match import (
     MIN_GAUGES_FOR_IMPROVEMENT,
+    REGULAR_RTOL,
     best_match_locate,
+    cell_id,
     field_shift_objective,
     grid_best_match,
     logvar_improvement,
+    nearest_cells,
     nearest_indices,
     neighborhood_match,
     null_improvement,
     vector_coherence,
 )
+
+MET_REFERENCE = Path(__file__).parent / 'reference' / 'met_nearest.json'
 
 
 def toy_grid(ny=80, nx=90, res=1000.0):
@@ -44,6 +52,296 @@ def test_nearest_indices_clips_rather_than_raising():
     """A point off the edge snaps to the end. Callers rely on this to avoid pre-filtering."""
     coords = np.arange(5) * 100.0
     np.testing.assert_array_equal(nearest_indices(coords, np.array([-1e6, 1e6])), [0, 4])
+
+
+# ------------------------------------------------------------------------------ nearest_cells
+# An anisotropic grid (1 km in x, 1.5 km in y), so that a guard built from the other axis's spacing is caught. Every
+# probe below is a multiple of 50 m, exact in binary, so ties and edges are exact.
+NCX, NCY = 40, 30
+NX_AX = np.arange(NCX) * 1000.0 - 20_000.0
+NY_AX = np.arange(NCY) * 1500.0 + 4_000.0
+
+
+def cells(sx, sy, gx=NX_AX, gy=NY_AX, edge_cells=0):
+    return nearest_cells(gx, gy, np.asarray(sx, float), np.asarray(sy, float), edge_cells)
+
+
+def test_nearest_cells_recovers_the_centres():
+    iy0, ix0 = np.array([0, 5, 17, 29]), np.array([39, 22, 0, 31])
+    iy, ix, keep, rep = cells(NX_AX[ix0], NY_AX[iy0])
+    np.testing.assert_array_equal(iy, iy0)
+    np.testing.assert_array_equal(ix, ix0)
+    assert keep.all() and rep == {'n_points': 4, 'outside_grid': 0, 'in_edge_zone': 0, 'usable': 4}
+
+
+def test_nearest_cells_switches_at_the_half_cell_and_a_tie_goes_to_the_higher_coordinate():
+    # 0.45 / 0.55 either side of the boundary, and the exact tie above an even and an odd index (round-half-even
+    # would send one of the two down)
+    frac = np.array([0.45, 0.5, 0.55])
+    for k in (20, 21):
+        _, ix, _, _ = cells(NX_AX[k] + frac * 1000.0, np.full(3, NY_AX[10]))
+        np.testing.assert_array_equal(ix, [k, k + 1, k + 1])
+        iy, _, _, _ = cells(np.full(3, NX_AX[10]), NY_AX[k] + frac * 1500.0)
+        np.testing.assert_array_equal(iy, [k, k + 1, k + 1])
+
+
+@pytest.mark.parametrize('axis', ['x', 'y'])
+def test_nearest_cells_edge_is_half_a_cell_low_end_included_high_end_excluded(axis):
+    ax, h = (NX_AX, 1000.0) if axis == 'x' else (NY_AX, 1500.0)
+    frac = np.array([0.45, 0.5, 0.55])
+    low, high = ax[0] - frac * h, ax[-1] + frac * h
+    other = np.full(3, NY_AX[10] if axis == 'x' else NX_AX[10])
+    for pos, expect in ((low, [True, True, False]), (high, [True, False, False])):
+        sx, sy = (pos, other) if axis == 'x' else (other, pos)
+        iy, ix, keep, rep = cells(sx, sy)
+        np.testing.assert_array_equal(keep, expect)
+        assert rep['outside_grid'] == 3 - sum(expect)
+        # a point off the grid still gets the edge cell, so the indices index safely
+        np.testing.assert_array_equal(ix if axis == 'x' else iy, [0] * 3 if pos is low else [len(ax) - 1] * 3)
+
+
+def test_nearest_cells_descending_axis_follows_the_coordinate():
+    gy = NY_AX[::-1]                                  # row 0 is the highest y
+    n = len(gy)
+    # a tie between rows 9 (higher y) and 10 goes to row 9, and between rows 10 and 11 to row 10
+    iy, _, _, _ = cells(np.full(2, NX_AX[5]), [(gy[9] + gy[10]) / 2, (gy[10] + gy[11]) / 2], gy=gy)
+    np.testing.assert_array_equal(iy, [9, 10])
+    # the low-coordinate end (the last row) includes its half cell; the high-coordinate end (row 0) excludes it
+    _, _, keep, _ = cells(np.full(4, NX_AX[5]), [gy[-1] - 750.0, gy[-1] - 825.0, gy[0] + 750.0, gy[0] + 675.0], gy=gy)
+    np.testing.assert_array_equal(keep, [True, False, False, True])
+    iy, _, _, _ = cells(np.full(2, NX_AX[5]), [gy[-1] - 750.0, gy[0] + 675.0], gy=gy)
+    np.testing.assert_array_equal(iy, [n - 1, 0])
+
+
+def test_nearest_cells_edge_zone_on_both_ends_of_both_axes():
+    r = 3
+    ix = np.array([r - 1, r, NCX - r - 1, NCX - r])
+    _, _, keep, rep = cells(NX_AX[ix], np.full(4, NY_AX[15]), edge_cells=r)
+    np.testing.assert_array_equal(keep, [False, True, True, False])
+    assert rep == {'n_points': 4, 'outside_grid': 0, 'in_edge_zone': 2, 'usable': 2}
+    iy = np.array([r - 1, r, NCY - r - 1, NCY - r])
+    _, _, keep, _ = cells(np.full(4, NX_AX[20]), NY_AX[iy], edge_cells=r)
+    np.testing.assert_array_equal(keep, [False, True, True, False])
+    _, _, keep, _ = cells(NX_AX[[0, -1]], NY_AX[[0, -1]], edge_cells=0)
+    assert keep.all()
+
+
+def test_nearest_cells_edge_cells_must_leave_an_interior_cell():
+    g = np.arange(11) * 1000.0
+    _, _, keep, _ = nearest_cells(g, g, g, g, 5)                    # 2e = n - 1: only the centre cell is kept
+    np.testing.assert_array_equal(keep, np.arange(11) == 5)
+    with pytest.raises(ValueError, match='no interior cell'):
+        nearest_cells(g, g[:10], g[:10], g[:10], 5)                 # 2e = n on y
+    with pytest.raises(ValueError, match='no interior cell'):
+        nearest_cells(g[:10], g, g[:10], g[:10], 5)                 # 2e = n on x
+    with pytest.raises(ValueError, match='no interior cell'):
+        nearest_cells(g, g, g, g, -1)
+
+
+def test_nearest_cells_edge_cells_is_a_required_integer():
+    with pytest.raises(TypeError):
+        nearest_cells(NX_AX, NY_AX, NX_AX[:1], NY_AX[:1])  # noqa  (no default, by design)
+    for bad in (2.5, True, '3'):
+        with pytest.raises(TypeError, match='integer'):
+            cells(NX_AX[:1], NY_AX[:1], edge_cells=bad)
+    _, _, keep, _ = cells(NX_AX[[1]], NY_AX[[1]], edge_cells=np.int64(1))
+    assert keep.all()
+
+
+@pytest.mark.parametrize('axis', ['gx', 'gy'])
+def test_nearest_cells_refuses_an_irregular_axis_on_either_axis(axis):
+    # an axis that skips from 20 to 80 km: the old arithmetic put a point at 40 km in the 90 km cell with keep True
+    bad = np.array([0.0, 10_000, 20_000, 80_000, 90_000, 100_000])
+    assert nearest_indices(bad, np.array([40_000.0]))[0] == 4
+    for b in (bad, bad[::-1]):                  # a descending axis is held to the same rule
+        kw = {'gx': b, 'gy': NY_AX} if axis == 'gx' else {'gx': NX_AX, 'gy': b}
+        with pytest.raises(ValueError, match=f'{axis} is not regular'):
+            nearest_cells(kw['gx'], kw['gy'], np.array([40_000.0]), np.array([40_000.0]), 0)
+
+
+def test_nearest_cells_refuses_a_one_sided_deviation():
+    g = np.arange(50) * 1000.0
+    g[20] -= 0.02 * 1000.0                      # one coordinate low, none high
+    with pytest.raises(ValueError, match='not regular'):
+        nearest_cells(g, g, g[:1], g[:1], 0)
+
+
+def test_nearest_cells_regularity_tolerance_on_both_sides():
+    assert REGULAR_RTOL == 1e-2
+    g = np.arange(50) * 1000.0
+    for accepted, refused in ((0.5, 2.0), (0.8, 1.2)):
+        ok, bad = g.copy(), g.copy()
+        ok[20] += accepted * REGULAR_RTOL * 1000.0      # one interior coordinate moved: the end-to-end line stays
+        bad[20] += refused * REGULAR_RTOL * 1000.0
+        nearest_cells(ok, g, g[:1], g[:1], 0)
+        with pytest.raises(ValueError, match='not regular'):
+            nearest_cells(bad, g, g[:1], g[:1], 0)
+
+
+def test_nearest_cells_accepts_a_regular_float32_longitude_axis():
+    lon = (170.0 + 0.0025 * np.arange(1600)).astype(np.float32)     # strays 3.9e-3 of a cell through storage alone
+    lat = (-45.0 + 0.0025 * np.arange(40)).astype(np.float32)
+    _, ix, keep, _ = nearest_cells(lon, lat, np.array([170.0 + 0.0025 * 1234.3]), np.array([-44.95]), 0)
+    assert ix[0] == 1234 and keep.all()
+
+
+def test_nearest_cells_is_exact_on_a_nearly_regular_axis():
+    # the first step made 0.8 % long, so that its error grows to a whole cell by index 150 (a real 3 km nest rebuilt
+    # from float32 lat/lon drifts 1.4 % of a cell): the first-step arithmetic goes wrong there, the search does not.
+    # The last line documents the arithmetic the search replaced, and changes if `nearest_indices` is ever made exact.
+    g = np.arange(200) * 1000.0
+    g[1] += 8.0
+    assert np.abs(g - np.arange(200) * 1000.0).max() / 1000.0 < REGULAR_RTOL
+    p = np.array([150.2 * 1000.0])
+    _, ix, keep, _ = nearest_cells(g, np.arange(10) * 1000.0, p, np.array([5000.0]), 0)
+    assert ix[0] == 150 and keep.all()
+    assert nearest_indices(g, p)[0] == 149                            # the arithmetic the search replaced
+
+
+@pytest.mark.parametrize('descending', [False, True])
+def test_nearest_cells_finds_the_true_nearest_centre_beside_every_midpoint(descending):
+    # an axis jittered within the tolerance (up to 4 m on 1 km cells): its true midpoints sit up to 4 m from those of
+    # any straight line, so probes 1 m either side of each true midpoint separate the exact search from arithmetic on
+    # the first step or on the end-to-end step
+    g = np.arange(60) * 1000.0 + np.random.default_rng(11).uniform(-4.0, 4.0, 60)
+    g = g[::-1] if descending else g
+    mid = (g[1:] + g[:-1]) / 2
+    p = np.concatenate([mid - 1.0, mid + 1.0])
+    _, ix, keep, _ = nearest_cells(g, np.arange(5) * 1000.0, p, np.full(p.shape, 2000.0), 0)
+    np.testing.assert_array_equal(ix, np.abs(g[None, :] - p[:, None]).argmin(1))
+    assert keep.all()
+    h = (g[-1] - g[0]) / (len(g) - 1)
+    straight = np.round((p - g[0]) / h).astype(int)                  # the end-to-end arithmetic must disagree
+    assert (straight != ix).sum() > 10
+
+@pytest.mark.parametrize('axis, match', [
+    (np.array([0.0, 1000.0, np.nan, 3000.0]), 'non-finite'),
+    (np.array([0.0, 1000.0, np.inf, 3000.0]), 'non-finite'),
+    (np.full(5, 5000.0), 'monotone'),
+    (np.array([0.0, 2000.0, 1000.0, 3000.0]), 'monotone'),
+    (np.array([5000.0]), 'at least 2'),
+    (np.zeros((3, 3)), 'at least 2'),
+])
+def test_nearest_cells_refuses_an_axis_it_cannot_use(axis, match):
+    with pytest.raises(ValueError, match=match):
+        nearest_cells(axis, NY_AX, np.array([0.0]), np.array([NY_AX[3]]), 0)
+
+
+def test_nearest_cells_casts_an_integer_axis_before_any_arithmetic():
+    gx = np.arange(20000, 30000, 100, dtype=np.int16)               # its own midpoint sum overflows int16
+    _, ix, keep, _ = nearest_cells(gx, NY_AX, np.array([29_660.0]), np.array([NY_AX[3]]), 0)
+    assert ix[0] == 97 and keep.all()
+
+
+@pytest.mark.parametrize('bad', ['sx', 'sy'])
+def test_nearest_cells_a_nan_point_is_off_the_grid(bad):
+    sx = np.array([NX_AX[5], NX_AX[6]])
+    sy = np.array([NY_AX[5], NY_AX[6]])
+    (sx if bad == 'sx' else sy)[0] = np.nan
+    iy, ix, keep, rep = cells(sx, sy, edge_cells=0)
+    np.testing.assert_array_equal(keep, [False, True])
+    assert rep == {'n_points': 2, 'outside_grid': 1, 'in_edge_zone': 0, 'usable': 1}
+    assert 0 <= iy[0] < NCY and 0 <= ix[0] < NCX
+
+
+def test_nearest_cells_refuses_points_whose_x_and_y_differ_in_shape():
+    # (3,) against (1,) and (1, 3) against (3, 1) broadcast silently, so only the function's own check refuses them
+    for a, b in (((3,), (2,)), ((3,), (1,)), ((1, 3), (3, 1))):
+        with pytest.raises(ValueError, match='sx and sy differ in shape'):
+            cells(np.full(a, NX_AX[5]), np.full(b, NY_AX[5]))
+
+
+def test_nearest_cells_keeps_the_shape_of_the_points():
+    sx = np.full((2, 3), NX_AX[5])
+    sx[1, 2] = np.nan
+    iy, ix, keep, rep = cells(sx, np.full((2, 3), NY_AX[7]))
+    assert iy.shape == ix.shape == keep.shape == (2, 3)
+    assert rep == {'n_points': 6, 'outside_grid': 1, 'in_edge_zone': 0, 'usable': 5}
+    iy, ix, keep, rep = cells(np.float64(NX_AX[5]), np.float64(NY_AX[7]))
+    assert (int(iy), int(ix), bool(keep)) == (7, 5, True) and rep['n_points'] == 1
+
+
+@pytest.mark.parametrize('masked', ['sx', 'sy'])
+def test_nearest_cells_a_masked_point_is_off_the_grid_and_a_masked_axis_is_refused(masked):
+    # one coordinate masked at a time: masking both would let either fill alone pass the test
+    sx = np.ma.masked_array([NX_AX[5], NX_AX[6]], mask=[masked == 'sx', False])
+    sy = np.ma.masked_array([NY_AX[5], NY_AX[6]], mask=[masked == 'sy', False])
+    _, _, keep, rep = nearest_cells(NX_AX, NY_AX, sx, sy, 0)          # not via cells(): its np.asarray drops the mask
+    np.testing.assert_array_equal(keep, [False, True])
+    assert rep['outside_grid'] == 1
+    gx = np.ma.masked_array(NX_AX, mask=np.arange(NCX) == 3)
+    with pytest.raises(ValueError, match='masked'):
+        nearest_cells(gx, NY_AX, NX_AX[:1], NY_AX[:1], 0)
+
+
+def test_nearest_cells_descending_x_axis_follows_the_coordinate():
+    gx = NX_AX[::-1]
+    _, ix, _, _ = cells([(gx[9] + gx[10]) / 2, (gx[10] + gx[11]) / 2], np.full(2, NY_AX[5]), gx=gx)
+    np.testing.assert_array_equal(ix, [9, 10])                       # the tie goes to the higher x, the lower index
+    _, ix, keep, _ = cells([gx[-1] - 500.0, gx[-1] - 550.0, gx[0] + 500.0, gx[0] + 450.0, gx[7]],
+                           np.full(5, NY_AX[5]), gx=gx)
+    np.testing.assert_array_equal(keep, [True, False, False, True, True])
+    np.testing.assert_array_equal(ix[[0, 3, 4]], [NCX - 1, 0, 7])
+
+
+def test_nearest_cells_casts_a_float32_axis_before_its_midpoints():
+    # the midpoint of two float32 coordinates rounds in float32; this point lies between that rounded midpoint and
+    # the true one, so only the float64 cast puts it in the right cell
+    lon = (170.0 + 0.0025 * np.arange(20)).astype(np.float32)
+    p = np.array([170.00875091552737])
+    _, ix, _, _ = nearest_cells(lon, np.arange(5.0), p, np.zeros(1), 0)
+    assert ix[0] == np.abs(lon.astype(np.float64) - p[0]).argmin() == 4
+
+
+def test_nearest_cells_edge_cells_as_a_small_numpy_integer():
+    g = np.arange(300) * 1000.0
+    for e in (np.int8(5), np.uint8(5)):
+        _, _, keep, _ = nearest_cells(g, g, g[[4, 5]], g[[150, 150]], e)
+        np.testing.assert_array_equal(keep, [False, True])
+    g = np.arange(200) * 1000.0
+    with pytest.raises(ValueError, match='no interior cell'):
+        nearest_cells(g, g, g[:1], g[:1], np.uint8(129))             # 2 * 129 wraps to 2 in uint8
+
+
+def test_nearest_cells_report_counts_partition_the_points():
+    sx = np.array([NX_AX[0] - 2000.0, NX_AX[1], NX_AX[20], NX_AX[21], np.inf])
+    sy = np.full(5, NY_AX[15])
+    _, _, keep, rep = cells(sx, sy, edge_cells=2)
+    assert rep == {'n_points': 5, 'outside_grid': 2, 'in_edge_zone': 1, 'usable': 2}
+    assert rep['outside_grid'] + rep['in_edge_zone'] + rep['usable'] == rep['n_points'] == int(keep.size)
+
+
+@pytest.mark.parametrize('name', ['lambert', 'latlon', 'latlon_desc'])
+def test_nearest_cells_matches_met(name):
+    """MET Point-Stat 12.2.2's NEAREST cell for every point, and its off-grid verdict, in both directions.
+
+    Frozen by ``reference/make_met_nearest_reference.py``. The Lambert grid holds random points and probes either side
+    of the half-cell edge on all four sides; the lat/lon grids hold exact ties and exact edges (their west side is left
+    out: MET wraps longitude, see the generator).
+    """
+    ref = json.loads(MET_REFERENCE.read_text())
+    c = next(c for c in ref['cases'] if c['name'] == name)
+    gx, gy = np.array(c['gx']), np.array(c['gy'])
+    sx = np.array([p['sx'] for p in c['points']])
+    sy = np.array([p['sy'] for p in c['points']])
+    met_kept = np.array([p['met_cell'] is not None for p in c['points']])
+    iy, ix, keep, _ = nearest_cells(gx, gy, sx, sy, 0)
+    bad = [p['sid'] for p, k, m in zip(c['points'], keep, met_kept, strict=True) if k != m]
+    assert not bad, f'keep differs from MET at {bad}'
+    met_cell = np.array([p['met_cell'] for p in c['points'] if p['met_cell'] is not None])
+    np.testing.assert_array_equal(cell_id(iy, ix, len(gx))[met_kept], met_cell)
+    assert met_kept.sum() < len(met_kept) and met_kept.sum() > len(met_kept) // 2   # probes either side of the edge
+
+
+def test_cell_id_is_row_major_unique_and_does_not_wrap():
+    assert cell_id(np.array([2]), np.array([3]), 10)[0] == 23
+    # int32 indices on a large grid: the id needs int64
+    assert cell_id(np.array([50_000], np.int32), np.array([7], np.int32), 50_000)[0] == 50_000 * 50_000 + 7
+    iy, ix = np.array([3, 3, 4, 3]), np.array([7, 8, 7, 7])
+    cid = cell_id(iy, ix, NCX)
+    assert len(set(cid[:3])) == 3 and cid[0] == cid[3]
+    wrap = cell_id(np.array([0, 1]), np.array([NCX - 1, 0]), NCX)
+    assert wrap[0] != wrap[1]
 
 
 # -------------------------------------------------------------------------- neighborhood_match

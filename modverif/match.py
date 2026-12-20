@@ -33,6 +33,13 @@ NULL_DIST_KM = (30.0, 80.0)
 # Minimum number of usable gauges before a log-variance ratio means anything.
 MIN_GAUGES_FOR_IMPROVEMENT = 8
 
+# How far an axis may stray from a straight line, end to end, as a fraction of one cell, before `nearest_cells` refuses
+# it. The nearest centre is found by search, so it is exact on any monotone axis; this bound only defines "regular" for
+# the half-cell edge and the edge zone, which then move by at most 1 % of a cell. Measured on real WRF axes: 0 on cfdb
+# x/y, 9.2e-5 on axes rebuilt from projected float32 lat/lon. A geographic axis stored as float32 strays in inverse
+# proportion to its step: 3.9e-3 at 0.0025 degrees near 170 E, and more than 1e-2 below about 0.001 degrees.
+REGULAR_RTOL = 1e-2
+
 
 def nearest_indices(coords: np.ndarray, points: np.ndarray) -> np.ndarray:
     """
@@ -53,9 +60,141 @@ def nearest_indices(coords: np.ndarray, points: np.ndarray) -> np.ndarray:
     np.ndarray
         Integer indices, clipped to the axis bounds -- a point outside the axis snaps to the nearest
         end rather than raising.
+
+    Notes
+    -----
+    The step comes from the first two coordinates, so on an axis that is only nearly regular (one
+    rebuilt from projected float32 latitudes and longitudes, for example) the error grows along the
+    axis: 1.4 % of a cell at the far end of a real 3 km WRF nest, which put 8 of about 765 gauges in
+    the neighbouring cell. `grid_best_match`, `null_improvement` and `field_shift_objective` use this
+    arithmetic. To match points to cells, use `nearest_cells`, which finds the exact nearest centre,
+    refuses an irregular axis and flags points off the grid instead of clipping them silently.
     """
     return np.clip(np.round((points - coords[0]) / (coords[1] - coords[0])).astype(int),
                    0, len(coords) - 1)
+
+
+def _regular_axis(a, name: str) -> tuple[np.ndarray, float]:
+    """The axis as float64, and its step, after refusing anything `nearest_cells` cannot use."""
+    if np.ma.is_masked(a):
+        raise ValueError(f'{name} has masked coordinates')
+    a = np.asarray(a, dtype=np.float64)        # before any arithmetic: an int16 axis overflows its own midpoints
+    if a.ndim != 1 or len(a) < 2:
+        raise ValueError(f'{name} must be a 1-D axis of at least 2 coordinates, got shape {a.shape}')
+    if not np.isfinite(a).all():
+        raise ValueError(f'{name} holds a non-finite coordinate')
+    d = np.diff(a)
+    if not ((d > 0).all() or (d < 0).all()):
+        raise ValueError(f'{name} must be strictly monotone')
+    h = (a[-1] - a[0]) / (len(a) - 1)
+    dev = float(np.abs(a - (a[0] + h * np.arange(len(a)))).max() / abs(h))
+    if not dev <= REGULAR_RTOL:
+        raise ValueError(f'{name} is not regular: it strays {dev:.2e} of a cell from a straight line, more than '
+                         f'REGULAR_RTOL = {REGULAR_RTOL}. (Storage alone can do this: a regular geographic axis '
+                         f'kept as float32 strays more than 1e-2 of a cell below a step of about 0.001 degrees, so '
+                         f'rebuild such an axis in float64 or project it.)')
+    return a, h
+
+
+def _nearest_and_inside(a: np.ndarray, h: float, p: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Nearest index on one axis (a tie goes to the higher coordinate) and whether p lies in [lo - h/2, hi + h/2)."""
+    asc = h > 0
+    up = a if asc else a[::-1]
+    i = np.searchsorted((up[1:] + up[:-1]) / 2, p, side='right')
+    if not asc:
+        i = len(a) - 1 - i
+    half = abs(h) / 2
+    inside = (p >= up[0] - half) & (p < up[-1] + half)
+    return i, inside
+
+
+def nearest_cells(gx, gy, sx, sy, edge_cells: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
+    """
+    Each point's nearest cell centre on a regular grid, with the points off the grid or in its edge zone flagged.
+
+    The same rule as MET Point-Stat's ``NEAREST`` interpolation on an exactly regular grid (checked against MET
+    12.2.2 in ``modverif/tests/reference/``). A point exactly halfway between two centres goes to the higher
+    coordinate, and a point is on the grid when it lies within half a cell of the outer centres, the low end included
+    and the high end excluded: ``lo - h/2 <= p < hi + h/2``. On a descending axis both rules follow the coordinate,
+    not the index. On an axis that is only nearly regular, MET extrapolates the first step and can pick the
+    neighbouring cell, but this function still returns the exact nearest centre. On a regional latitude-longitude
+    grid MET also rejects every point west of the first column's centre (it takes longitude modulo 360). This
+    function keeps that half cell like the other three.
+
+    The nearest cell, not an interpolated value, is the honest default for comparing a field with gauges. Bilinear
+    interpolation smooths a sharp field more than a broad one, so it penalises the sharper of two models at the heavy
+    end, and on a 1-D test case the two methods disagreed about which model was better.
+
+    Parameters
+    ----------
+    gx, gy : array_like
+        The grid's x (column) and y (row) axes, 1-D, strictly monotone and regular to ``REGULAR_RTOL`` of a cell,
+        in a projected CRS. Ascending or descending.
+    sx, sy : array_like
+        Point coordinates **already projected into the grid's CRS**, of one shape. The projection is the caller's
+        job, and so is its exact definition: a WRF grid lies on a 6,370 km sphere, and the same Lambert parameters
+        on the WGS84 ellipsoid move points by up to about 1.5 km over New Zealand. Longitudes are not wrapped. A
+        masked point counts as off the grid.
+    edge_cells : int
+        How many outer rows and columns to exclude, for example a model's lateral relaxation zone. Required, with
+        no default: 0 keeps every cell on the grid. It must leave at least one interior cell on each axis.
+
+    Returns
+    -------
+    iy, ix : np.ndarray
+        Row and column of each point's nearest centre, always within the grid, in the shape of ``sx`` (a numpy
+        scalar for a 0-d point). A point off the grid gets the nearest edge cell, as `nearest_indices` gives it, so
+        index with ``keep``: ``field[iy[keep], ix[keep]]``.
+    keep : np.ndarray
+        True where the point is on the grid and outside the edge zone. A NaN, infinite, or masked coordinate is off
+        the grid.
+    report : dict
+        ``n_points``, ``outside_grid``, ``in_edge_zone`` and ``usable``. The last three sum to ``n_points``;
+        print them beside any result.
+
+    Raises
+    ------
+    ValueError
+        An axis that is not 1-D with at least 2 finite, unmasked, strictly monotone, regular coordinates; points whose
+        x and y differ in shape; an ``edge_cells`` that is negative or leaves no interior cell.
+    TypeError
+        An ``edge_cells`` that is not an integer.
+
+    Examples
+    --------
+    >>> import pyproj
+    >>> to_grid = pyproj.Transformer.from_crs('EPSG:4326', grid_crs, always_xy=True)  # doctest: +SKIP
+    >>> sx, sy = to_grid.transform(lon, lat)                                           # doctest: +SKIP
+    >>> iy, ix, keep, report = nearest_cells(gx, gy, sx, sy, edge_cells=5)             # doctest: +SKIP
+    >>> values = field[iy[keep], ix[keep]]                                             # doctest: +SKIP
+    """
+    gx, hx = _regular_axis(gx, 'gx')
+    gy, hy = _regular_axis(gy, 'gy')
+    # a masked point becomes NaN, so it is off the grid; np.asarray alone would keep the value under the mask
+    sx = np.ma.filled(np.ma.asarray(sx, dtype=np.float64), np.nan)
+    sy = np.ma.filled(np.ma.asarray(sy, dtype=np.float64), np.nan)
+    if sx.shape != sy.shape:
+        raise ValueError(f'sx and sy differ in shape: {sx.shape} and {sy.shape}')
+    if isinstance(edge_cells, (bool, np.bool_)) or not isinstance(edge_cells, (int, np.integer)):
+        raise TypeError(f'edge_cells must be an integer, got {edge_cells!r}')
+    edge_cells = int(edge_cells)              # a numpy int8 would overflow in the arithmetic below
+    if edge_cells < 0 or 2 * edge_cells >= min(len(gx), len(gy)):
+        raise ValueError(f'edge_cells = {edge_cells} leaves no interior cell on a {len(gy)} x {len(gx)} grid')
+
+    ix, in_x = _nearest_and_inside(gx, hx, sx)
+    iy, in_y = _nearest_and_inside(gy, hy, sy)
+    inside = in_x & in_y
+    interior = ((ix >= edge_cells) & (ix < len(gx) - edge_cells)
+                & (iy >= edge_cells) & (iy < len(gy) - edge_cells))
+    keep = inside & interior
+    report = {'n_points': int(sx.size), 'outside_grid': int((~inside).sum()),
+              'in_edge_zone': int((inside & ~interior).sum()), 'usable': int(keep.sum())}
+    return iy, ix, keep, report
+
+
+def cell_id(iy, ix, nx: int) -> np.ndarray:
+    """A single integer per grid cell (row-major: ``iy * nx + ix``), for grouping points that share a cell."""
+    return np.asarray(iy).astype(np.int64) * nx + np.asarray(ix).astype(np.int64)
 
 
 def neighborhood_match(
@@ -299,7 +438,7 @@ def null_improvement(
     field : np.ndarray
         Gridded model values.
     gx, gy : np.ndarray
-        Ascending, regularly spaced grid axes.
+        Ascending, regularly spaced grid axes (see `nearest_indices`).
     sx, sy : np.ndarray
         True point coordinates -- displaced internally, not modified.
     obs : np.ndarray
@@ -412,7 +551,7 @@ def field_shift_objective(
     field : np.ndarray
         Gridded model values, shape ``(len(gy), len(gx))``.
     gx, gy : np.ndarray
-        Ascending, regularly spaced grid axes in a projected metric CRS.
+        Ascending, regularly spaced grid axes in a projected metric CRS (see `nearest_indices`).
     sx, sy : np.ndarray
         Point coordinates in the same CRS.
     obs : np.ndarray
