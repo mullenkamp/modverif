@@ -34,8 +34,9 @@ All inputs/outputs use the [cfdb](https://github.com/mullenkamp/cfdb) format. St
   other functions still use `nearest_indices`' first-step arithmetic.
 - `modverif/spatial.py` — Variogram (nugget-fixed fit + bootstrap), Moran's I with permutation
   inference, k-means regionalisation.
-- `modverif/stats.py` — Permutation p-values, Holm correction, eta-squared. Separate from `spatial`
-  because none of it is spatial.
+- `modverif/stats.py` — Permutation p-values, Holm correction, `maxt_adjust` (family-wise control for tests that share their
+  null draws, checked against frozen GET output in `tests/reference/`), eta-squared. Separate from `spatial` because none of
+  it is spatial.
 - `modverif/crossval.py` — Out-of-sample assessment: leave-one-out, leave-one-group-out, and a
   hold-out-high extrapolation test.
 - `modverif/flow.py` — Water-balance checks for river gauges: water years, coverage, the implied P multiplier, Pettitt step tests;

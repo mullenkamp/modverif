@@ -1,8 +1,9 @@
 """
 Resampling inference and multiple-comparison corrections.
 
-Deliberately **not** in `modverif.spatial`: nothing here is spatial. A permutation p-value, a
-family-wise error correction and a variance-explained ratio are general statistical tools, and the
+Deliberately **not** in `modverif.spatial`: nothing here is spatial. A permutation p-value, two
+family-wise error corrections (Holm, and maxT for tests whose null draws were made together) and a
+variance-explained ratio are general statistical tools, and the
 next code to need them is as likely to be a teleconnection analysis as a variogram. Burying them in a
 module named for one application is how a second consumer ends up writing its own copy.
 
@@ -55,7 +56,119 @@ def holm_adjust(pvals) -> np.ndarray:
     return adj
 
 
-def permutation_pvalue(observed: float, null, side: str = 'greater') -> float:
+def maxt_adjust(observed, null, side: str = 'greater', rtol: float | None = None) -> np.ndarray:
+    """
+    Single-step maxT adjusted p-values on permutation-standardised statistics, one per test.
+
+    Controls the family-wise error rate over a family of tests whose null draws were made together, such as one score at
+    several accumulation lengths and neighbourhood sizes. It uses the dependence between the tests, so it can reject
+    more than :func:`holm_adjust` when they are strongly correlated.
+
+    Each test is standardised by its mean and SD over all ``B + 1`` sets: the observed one and the ``B`` draws. A set's
+    maximum is its largest standardised value over the family. A test's adjusted p is the share of sets whose maximum
+    reaches the observed value's standardised value in that test. The smallest adjusted p is the p of the whole family.
+
+    Parameters
+    ----------
+    observed : array-like, shape (K,)
+        The statistic of each test on the real data.
+    null : array-like, shape (B, K)
+        The same statistics on the null draws. **Row b must be one null realisation across every test**, for example one
+        random shift of the model scored at every scale. The function cannot check this.
+    side : {'greater', 'less'}
+        ``'greater'`` (default) tests whether the observed values are unusually **high**, ``'less'`` whether they are
+        unusually **low**. In a family that mixes the two, negate the statistics that are better when low.
+    rtol : float, optional
+        Two values closer than ``rtol`` times the test's largest magnitude count as tied, and a tie counts against the
+        observed. Default: 1e-9, or 100 machine epsilons where an input is stored at lower precision (1.2e-5 for
+        float32). The precision is read from the dtypes, so float32 values already cast to float64 get 1e-9.
+
+    Returns
+    -------
+    np.ndarray, shape (K,)
+        Adjusted p-values, each at least ``1 / (B + 1)``. A level of 0.05 therefore needs 19 draws or more.
+
+    Raises
+    ------
+    ValueError
+        If the shapes do not match, there are no draws, a value is missing or infinite, a test's draws are equal to
+        within the tolerance (the null says nothing about it), a test's values are too small or too large to
+        standardise in float64 (a spread below about 1e-160 or above about 1e150), or ``side`` is unknown.
+
+    Notes
+    -----
+    **Missing values are refused, because the easy ways round them can bias the test.** Fill a masked array with NaN
+    first. There are two cases:
+
+    - *The test is left out by a rule that looks at no set*, for example because the observations hold too few events.
+      Drop it from ``observed`` and from ``null``, even where the draws have values: the rule treats every set alike.
+    - *The observed statistic itself failed*, and might not have under another draw. Drop the test, and keep only the
+      draws that fail in exactly the same tests. Keeping every draw that is complete in the remaining tests gave
+      false-positive rates of up to 0.32 at a nominal 0.05 in simulations where failure depended on the scores::
+
+          ok = np.isfinite(observed)
+          keep = (np.isfinite(null) == ok).all(axis=1)
+          p = maxt_adjust(observed[ok], null[keep][:, ok])
+
+      The smallest p is then ``1 / (B' + 1)`` for the ``B'`` draws kept. If no draw fails where the observed did, none
+      is kept, and these draws hold no valid test.
+
+    **What is controlled.** If no test has an effect, the chance of any false positive is at most the level, for any
+    number of draws and any shape of null. If some tests do have an effect, the guarantee for the others needs subset
+    pivotality: the joint null of a group of tests must not depend on whether the other tests have an effect. Tests with
+    heavy-tailed nulls supply more of the maxima than the others, which costs the others power.
+
+    **The tolerance** follows the test's largest magnitude, not the observed value as in
+    ``scipy.stats.monte_carlo_test``. Two tests with the same set of discrete values tie exactly, and rounding in the
+    standardising breaks such ties even where the observed value is 0. The default of 1e-9 was measured on the null
+    draws of four storm evaluations: rounding separated equal scores by up to about 1e-10 of their largest magnitude,
+    far more than machine precision, and genuinely different scores were rarely closer than 1e-9. A statistic that
+    carries absolute rounding noise around 0 should be rounded before the call. :func:`permutation_pvalue` has no
+    tolerance by default.
+
+    **Name and reference.** The single-step maxT adjusted p is eq. 11 of Ge, Dudoit and Speed (2003, Berkeley technical
+    report 633), who attribute it to Westfall and Young (1993). Standardising by the mean and SD over all sets makes it
+    the studentised maximum deviation test of Myllymaki et al. (2017, arXiv 1307.0239, eq. 21), which is two-sided. The
+    values of the R package GET are reproduced in modverif's tests: two-sided through a mirrored family (the statistics
+    and their negatives), and one-sided on curves centred beforehand, because GET's one-sided form does not centre. Two
+    conventions differ from GET's: GET gives a test whose sets are all equal a weight of 0, where this function refuses
+    it, and GET has no tie tolerance.
+    """
+    if side not in ('greater', 'less'):
+        raise ValueError(f"side must be 'greater' or 'less', got {side!r}")
+    observed, null = np.ma.asarray(observed), np.ma.asarray(null)
+    if observed.ndim != 1 or null.ndim != 2 or null.shape[1] != len(observed) or not observed.size:
+        raise ValueError(
+            f'maxt_adjust needs observed of shape (K,) and null of shape (B, K), got {observed.shape} and {null.shape}')
+    if not len(null):
+        raise ValueError('maxt_adjust received no draws. If they were dropped to match where the observed statistic '
+                         'failed, no draw failed there, and these draws hold no valid test.')
+    if rtol is None:  # read before the cast: a float32 statistic ties to float32 rounding
+        kinds = [a.dtype for a in (observed, null) if a.dtype.kind == 'f']
+        rtol = max([1e-9] + [100 * float(np.finfo(k).eps) for k in kinds])
+    observed, null = (np.ma.filled(a.astype(float), np.nan) for a in (observed, null))
+    if not (np.isfinite(observed).all() and np.isfinite(null).all()):
+        raise ValueError(
+            'maxt_adjust received missing or infinite values. Drop a test that is undefined for every set alike from '
+            'both inputs. If an observed statistic failed, also keep only the draws that fail in the same tests (see '
+            'the docstring): other ways of dropping draws can inflate the false-positive rate.')
+    flat = np.ptp(null, axis=0) <= rtol * np.abs(null).max(0)
+    if flat.any():
+        raise ValueError(f'maxt_adjust: the draws of test(s) {np.flatnonzero(flat).tolist()} are all equal (to within '
+                         'rtol), so they are no null to compare with. Drop those tests from both inputs.')
+    sets = (1 if side == 'greater' else -1) * np.vstack([observed, null])
+    by_test = np.ascontiguousarray(sets.T)  # numpy sums a contiguous row pairwise, so its rounding grows slowly with B
+    with np.errstate(all='ignore'):
+        sd = by_test.std(1)
+        z = (sets - by_test.mean(1)) / sd
+    if not (np.isfinite(sd).all() and (sd > 0).all() and np.isfinite(z).all()):
+        raise ValueError('maxt_adjust: the values of a test are too small or too large to standardise in float64. '
+                         'Rescale them.')
+    tol = rtol * np.abs(sets).max(0) / sd
+    return (z.max(1)[:, None] >= z[0] - tol).mean(0)
+
+
+def permutation_pvalue(observed: float, null, side: str = 'greater', rtol: float = 0.0) -> float:
     """
     One-sided permutation p-value with the add-one correction.
 
@@ -76,6 +189,12 @@ def permutation_pvalue(observed: float, null, side: str = 'greater') -> float:
         it is unusually **low**. There is no two-sided option: the tests this serves all have a
         directional prior, and picking a side after seeing the data is what the correction above
         cannot save you from.
+    rtol : float
+        A draw within ``rtol * abs(observed)`` of the observed value counts as tied with it, hence as extreme. The
+        default of 0 counts exact ties only, so a draw one rounding step short of the observed value counts as beaten.
+        ``scipy.stats.monte_carlo_test`` uses 100 machine epsilons (2.2e-14 for float64, 1.2e-5 for float32), which is
+        the better choice for statistics with repeated values. It is relative to the observed value, so it is 0 where
+        that value is 0. :func:`maxt_adjust` has a tolerance by default.
 
     Returns
     -------
@@ -105,10 +224,11 @@ def permutation_pvalue(observed: float, null, side: str = 'greater') -> float:
     if not finite.any():
         raise ValueError('permutation_pvalue received no finite null replicates')
     null = null[finite]
+    tol = rtol * np.abs(observed)
     if side == 'greater':
-        extreme = np.sum(null >= observed)
+        extreme = np.sum(null >= observed - tol)
     elif side == 'less':
-        extreme = np.sum(null <= observed)
+        extreme = np.sum(null <= observed + tol)
     else:
         raise ValueError(f"side must be 'greater' or 'less', got {side!r}")
     return (extreme + 1) / (len(null) + 1)
