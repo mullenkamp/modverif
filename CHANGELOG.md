@@ -11,7 +11,24 @@ can change a number a user has already published is called out explicitly.
 
 ## [Unreleased]
 
-**Purely additive:** nothing that shipped in 0.8.0 changed behaviour, so no published number can change.
+**Breaking: `modverif.wrfio` is removed** (see "Removed"). Nothing else that shipped in 0.8.0 changed behaviour, so no
+published number can change.
+
+### Removed
+
+- **`modverif.wrfio`** (`WRFFile`, `NetCDF4Writer`) and the `h5py` dependency it alone needed. It read raw wrfout files
+  with h5py, and no module of modverif used it: every evaluator reads cfdb. Read WRF output through cfdb-ingest's
+  `WrfIngest`. It converts every derived field `WRFFile` offered:
+
+  | `WRFFile` | cfdb-ingest key (cfdb name) |
+  |---|---|
+  | `get_slp` | `SLP` (`mslp`): WRF's own SLP, or a hypsometric value from PSFC, T2, and HGT |
+  | `get_wind_speed`, `get_wind_direction` (10 m) | `WIND10` (`wind_speed`), `WIND_DIR10` (`wind_direction`) |
+  | `get_rh`, `get_dewpoint` (2 m) | `RH2` (`relative_humidity`), `TD2` (`dew_temp`) |
+  | `get_theta`, `get_theta_e` (2 m) | `THETA2` (`potential_temperature`), `THETA_E2` (`equivalent_potential_temperature`) |
+
+  `get_slp`'s `smoothing_sigma` has no equivalent: apply `scipy.ndimage.gaussian_filter` to the field. To write
+  netCDF, export a cfdb dataset with `cfdb.cfdb_to_netcdf4`.
 
 ### Added
 

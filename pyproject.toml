@@ -18,7 +18,6 @@ dependencies = [
   # calendar-anchored groupby -- a consumer on 0.8.x is not running the code this is tested against.
   'cfdb>=0.9.5',
   'pyproj',
-  'h5py',
   'rechunkit>=0.6.0',
   'numpy>2',
   'matplotlib',

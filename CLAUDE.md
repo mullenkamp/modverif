@@ -29,7 +29,9 @@ All inputs/outputs use the [cfdb](https://github.com/mullenkamp/cfdb) format. St
   the three missing-value conventions are not interchangeable, and tie-breaking is load-bearing.
 - `modverif/match.py` — Point-to-grid neighbourhood matching plus the selection-bias null, vector
   coherence and field-shift objective. A neighbourhood search flatters even a skill-less model, so
-  `null_improvement` is not optional decoration.
+  `null_improvement` is not optional decoration. `nearest_cells` is the guarded point-to-cell matcher (exact
+  nearest centre, MET's NEAREST at ties and edges, checked against frozen MET output in `tests/reference/`); the
+  other functions still use `nearest_indices`' first-step arithmetic.
 - `modverif/spatial.py` — Variogram (nugget-fixed fit + bootstrap), Moran's I with permutation
   inference, k-means regionalisation.
 - `modverif/stats.py` — Permutation p-values, Holm correction, eta-squared. Separate from `spatial`
@@ -43,7 +45,8 @@ All inputs/outputs use the [cfdb](https://github.com/mullenkamp/cfdb) format. St
   top peaks, the centre of timing (Stewart et al. 2005). One `valid` mask for both series; every NaN carries a reason.
 - `modverif/stagegate.py` — Whether a change to a flow model is kept: a jackknife interval across water years and a rule with three
   verdicts. Deterministic, and its numbers come from the caller (`Rules` has no defaults). Built for thalweg (`docs/evaluation.md` §2.3).
-- `modverif/wrfio.py` — Legacy WRF I/O using h5py.
+
+The legacy `wrfio.py` (raw wrfout reading with h5py) was removed after 0.8.0: read WRF output through cfdb-ingest.
 
 ⚠ **Two cross-correlation functions coexist in `metrics.py` with OPPOSITE sign conventions**
 (`compute_lagged_correlation`: positive = model leads; `compute_xcorr_best_lag`: positive = model

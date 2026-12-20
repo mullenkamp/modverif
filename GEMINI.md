@@ -12,7 +12,7 @@ The core purpose of the project is to provide a robust way to compare two or mor
 ### Key Technologies
 - **Python:** >= 3.10 (Targeting 3.11)
 - **UV:** Build system and environment management.
-- **Data Handling:** `h5py` (HDF5/NetCDF4), `numpy`, `scipy`, `rechunkit` (for efficient large-scale data processing).
+- **Data Handling:** `cfdb` (inputs and outputs), `numpy`, `scipy`, `rechunkit` (for efficient large-scale data processing).
 - **Visualization:** `matplotlib`, `cartopy`.
 - **Quality Assurance:** `pytest`, `ruff`, `black`, `mypy`.
 - **Documentation:** `mkdocs` with the Material theme and `mkdocstrings`.
@@ -71,7 +71,6 @@ uv build
 ### Package Structure
 - `modverif/`: The main package directory.
     - `evaluate.py`: Contains the high-level API for model evaluation (`evaluate_models_cell`, `evaluate_models_domain`, `evaluate_cyclones`).
-    - `wrfio.py`: Handles WRF-specific file I/O, providing abstractions for NetCDF4/HDF5 files.
     - `cyclone.py`: Specialized logic for cyclone tracking, sea level pressure (SLP) calculation, and radius estimation.
     - `tests/`: Comprehensive test suite using `pytest`.
 - `docs/`: Source files for MkDocs documentation.
