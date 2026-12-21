@@ -26,6 +26,7 @@ versus the model got the amount wrong.
 | [`grid_best_match`](#modverif.match.grid_best_match) | Values only, for a whole point set — the null's workhorse |
 | [`logvar_improvement`](#modverif.match.logvar_improvement) | How much scatter did the search remove? |
 | [`null_improvement`](#modverif.match.null_improvement) | How much of that was luck? |
+| [`displaced_cells`](#modverif.match.displaced_cells) | Where does the network land when moved, for pricing any other statistic? |
 
 `best_match_locate` is the one that turns matching into a *measurement*: knowing a matching value sits
 4 km away is weaker than knowing the match sits consistently northwest of every gauge. The first is a
@@ -75,6 +76,81 @@ field's spatial structure, and destroys only the correspondence — which is wha
     Each attempt takes exactly a bearing then a distance, *including attempts later discarded* for
     landing off-footprint. Batching the draws with a `size=` argument, reordering them, or
     precomputing the offsets changes every downstream number while looking like a speed-up.
+
+## A displacement null for any statistic
+
+`displaced_cells` gives the same displaced networks as cells, so any statistic can be priced: a correlation, a CRPS, a
+box fraction. Its draws are `null_improvement`'s attempts, in the same order from the same seed. It can draw them in one
+batch because it rejects none. Every point of a draw moves by one offset; a point that lands off the grid or in the edge
+zone has `keep` False.
+
+```python
+import numpy as np
+from modverif.match import displaced_cells, nearest_cells
+from modverif.stats import permutation_pvalue
+
+iy0, ix0, keep0, _ = nearest_cells(gx, gy, sx, sy, edge_cells=5)
+iy, ix, keep, offsets = displaced_cells(gx, gy, sx, sy, 5, 999, np.random.default_rng(1), (30.0, 80.0))
+
+def r(model, obs):
+    return np.corrcoef(model, obs)[0, 1]
+
+real = r(field[iy0[keep0], ix0[keep0]], obs[keep0])     # only the points the real network keeps
+n = keep0.sum()
+draws = []
+for b in range(len(iy)):
+    k = keep[b] & keep0                       # keep describes the displaced place only
+    if k.sum() < 0.8 * n:
+        continue                              # too few points left to score fairly
+    # the real's footing: score the real network on this draw's points too
+    draws.append(real - (r(field[iy0[k], ix0[k]], obs[k]) - r(field[iy[b, k], ix[b, k]], obs[k])))
+p = permutation_pvalue(real, np.array(draws))
+```
+
+Both masks matter. A point off the grid at its real place has `keep0` False, but a draw that moves it onto the grid
+has `keep` True there, so a draw's points are `keep[b] & keep0`. Without `keep0`, the real network is scored at clipped
+edge cells.
+
+The example combines the two treatments of draws that lose points. The comparison on the real's footing scores the
+real network on the same points as each draw, so a draw that lost points is not compared with the whole network.
+Dropping the draws that keep under 80 % of the points also held its level alone, but it favours shifts away from the
+grid's edges and leaves fewer draws. Footing alone, down to the 3 points a correlation needs, made the test
+conservative for a network near the grid's edge: draws left with a handful of points are close to coin flips. For a
+family of tests (`modverif.stats.maxt_adjust`), make one call for every test, and drop a draw from every test or from
+none.
+
+!!! warning "The test is approximate, and the band decides which way it errs"
+
+    The draws all lie at least the band's minimum from the real network but can lie close to each other, so they are
+    correlated with each other more than with the real statistic. Measured with Pearson's r on stationary Gaussian
+    fields unrelated to 64 real gauges on a 219 × 213 km grid, band 30–80 km, 2,000 fields per row:
+
+    | field's correlation falls to 1/e at | rejected at 0.05 (199 draws) | at 0.01 (199 draws) | at 0.001 (999 draws) |
+    |---|---|---|---|
+    | under 1 km | 4.3–4.5 % | 0.7–1.0 % | 0 % |
+    | 10 km | 4.7–5.2 % | 1.0–1.4 % | 0.1 % |
+    | about 20 km | 5.9–7.5 % | 1.4–3.2 % | 0.35–0.4 % |
+    | 35–40 km | 6.9–7.9 % | 2.4–3.8 % | 1.5–1.6 % |
+
+    **The excess grows toward small p**, to 16 times nominal at 0.001, so do not read p-values below about 0.01
+    literally. A max-T family over such draws (`modverif.stats.maxt_adjust`) inherits the excess, by an amount not
+    measured. The ranges span the ways of treating draws that lose points: three at 199 draws, and two at 0.001,
+    because the complete draws alone (about 540 of 999) cannot give a p that small.
+
+    The band's minimum causes it. On a 600 km grid where no draw loses a point, the band 30–80 km gave 6.4 % at 0.05
+    for the 20 and 35–40 km fields. With no minimum and distances uniform over the area of a 0–80 km disc, the law of
+    the published random shift test, the same fields gave 4.3–5.0 %. This function's own law with no minimum,
+    `null_dist_km=(0, 80)`, takes the distance uniform, so it crowds the draws near the real place, and it gave
+    1.1–1.2 %. Mrkvička et al. (2021, *Spatial Statistics* 42, 100430) state that no random shift test is exactly
+    exchangeable.
+
+    Before trusting a p-value, calibrate: run the whole test on fields unrelated to the points but with the model's
+    own structure. A field whose climatology changes across the band (a coast, terrain), or a network placed where
+    the field is unusual, adds a bias of its own.
+
+A rejection means the statistic is better at the real places than at the band's distances, not that the model has
+skill at the grid scale. The band is part of the hypothesis: set it from the displacement you are pricing, such as how
+far the model's storms are seen to be misplaced.
 
 ## Example
 

@@ -68,6 +68,18 @@ published number can change.
   `modverif/tests/reference/make_maxt_reference.py`; every frozen p is counted from GET's own values.
 - **`permutation_pvalue(..., rtol=0.0)`**: a relative tolerance for ties, as in `scipy.stats.monte_carlo_test`. The default
   keeps every existing p-value.
+- **`modverif.match.displaced_cells`**: a displacement null for any statistic. It moves a whole point network by
+  `n_draws` common random offsets and returns each draw's cells and `keep` from `nearest_cells`, so any statistic can
+  be scored at the displaced places. `null_improvement` does the same for its one statistic and is unchanged. Moved
+  from wrf-model-eval's `scale_eval.null_cells`. On the four networks of that evaluation (62–71 gauges, 999 draws) it
+  gives the same cells and `keep` in every draw, on axes that are exactly regular. It takes about 3 ms where the old
+  loop took 10 s. Its draws are `null_improvement`'s attempts in the same order from the same seed, and three offsets
+  are frozen in `test_match` so that a change in numpy's random stream shows. The distance band is required.
+  **The docstring warns that the test is approximate:** on smooth fields unrelated to the points it rejected at 0.05
+  in 6–8 % of cases, and p = 0.001 (from 999 draws) occurred up to 16 times too often. The band's minimum causes
+  the excess: with distances uniform over the area of a 0–80 km disc, the published law, the test held its level. The
+  nearest published method, the random shift test of Dvořák et al. (2022), is named there with three departures.
+  The page `docs/reference/match.md` has an example and the measured sizes.
 
 ### Documentation
 

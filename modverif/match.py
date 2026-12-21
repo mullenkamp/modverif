@@ -4,7 +4,8 @@ Point-to-grid neighborhood matching, and the selection-bias null that keeps it h
 When a model is compared against point observations at the model's own nearest cell, a spatially
 displaced but otherwise correct forecast scores badly. Relaxing the comparison to "the best-matching
 cell within R" separates an *amplitude* error from a *placement* error -- but only if you also price
-what that search buys by luck, which is what `null_improvement` is for.
+what that search buys by luck, which is what `null_improvement` is for. `displaced_cells` gives the same displaced
+networks as cells, to price any other statistic.
 
 **NOTE:**
    **This is the point-based neighborhood family. The grid-based one lives in**
@@ -475,6 +476,136 @@ def null_improvement(
         if np.isfinite(imp):
             out.append(imp)
     return np.array(out)
+
+
+def displaced_cells(gx, gy, sx, sy, edge_cells: int, n_draws: int, rng: np.random.Generator,
+                    null_dist_km: tuple[float, float]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    A displacement null for any statistic: the cells of a point network moved by ``n_draws`` common random offsets.
+
+    Each draw moves **every** point by one offset (a uniform bearing and a uniform distance in ``null_dist_km``) and
+    finds the displaced points' cells with `nearest_cells`. Score your statistic at the real cells and at each draw's
+    cells: the draws keep the network's geometry and the field's structure, and break only the correspondence at the
+    band's distances. `null_improvement` does the same for one built-in statistic. This function returns the cells, so
+    any statistic can be priced (a correlation, a CRPS, a box fraction).
+
+    **WARNING:**
+       **The test is approximate, and on a smooth field it rejects too often.** The draws all lie at least the band's
+       minimum from the real network but can lie close to each other, so they are correlated with each other more than
+       with the real statistic. On stationary Gaussian fields unrelated to the points, with the band 30-80 km, Pearson's
+       r tested against 199 draws rejected at 0.05 in 4-5 % of fields when the field's correlation fell to 1/e within
+       10 km, but in 6-8 % (and in 1.4-3.8 % at 0.01) when it fell to 1/e at about 20-40 km. **The excess grows toward
+       small p:** with 999 draws, p = 0.001 occurred in 0.35-0.4 % of such fields at 20 km and in 1.5-1.6 % at 35-40 km,
+       up to 16 times nominal. So do not read p-values below about 0.01 literally. A max-T family over such draws
+       (`modverif.stats.maxt_adjust`) inherits the excess, by an amount not measured. The band's minimum causes it:
+       without one, uniform over the area of a 0-80 km disc, the same kind of fields held their level (4.3-5.0 %). This
+       function's own law with no minimum crowds the draws near the real place and was conservative (1.1-1.2 %).
+       Before trusting a p-value, calibrate: run the whole test on fields unrelated to the points but with the model's
+       own structure. A field whose rain climatology changes across the band (coast, terrain), or a network placed where
+       the field is unusual, adds a bias of its own.
+
+    A rejection means the statistic is better at the real places than at the band's distances. It is not skill at the
+    grid scale. The band is part of the hypothesis: set it from the displacement being priced, such as how far the
+    model's storms are seen to be misplaced.
+
+    The nearest published method is the random shift test of marks against a covariate field (Dvorak, Mrkvicka, Mateu
+    and Gonzalez 2022, *International Statistical Review* 90, 592-621; R package NTSS, ``PMC.test``). It also keeps the
+    field fixed, moves the points with their values by one vector, and drops the points that leave the window. It
+    departs in three ways:
+
+    - it tests independence. Here the model and the points share the weather, so the question is placement, and the
+      band's minimum keeps every draw off the real place;
+    - its shifts are uniform over the area of a disc, whereas here the distance is uniform, which crowds the draws
+      toward the band's minimum;
+    - it standardises each draw's statistic by its variance (about 1/n for a correlation over n points); here the
+      statistic is the caller's.
+
+    Mrkvicka et al. (2021, *Spatial Statistics* 42, 100430) state that no random shift test is exactly exchangeable.
+    This function's name was not checked against another implementation.
+
+    Parameters
+    ----------
+    gx, gy : array_like
+        The grid's axes, as for `nearest_cells`, **in metres**.
+    sx, sy : array_like
+        The real points, 1-D and of equal length, projected into the grid's CRS. A masked or NaN point is off the grid
+        in every draw.
+    edge_cells : int
+        Outer rows and columns to exclude, as for `nearest_cells`.
+    n_draws : int
+        Number of offsets, at least 1.
+    rng : np.random.Generator
+        The caller's generator. The draws are ``null_improvement``'s attempts in the same order (a bearing, then a
+        distance) from the same generator state, so a seed gives the same offsets in both. Here they are drawn in one
+        batch, which gives the same stream because no draw is rejected. The offsets do not depend on the points, so one
+        seed gives the same offsets for any network.
+    null_dist_km : tuple of float
+        ``(min, max)`` distance of an offset, in km of map distance, as for `null_improvement`. Required: there is no
+        default band. ``(0, 0)`` gives the real network in every draw.
+
+    Returns
+    -------
+    iy, ix, keep : np.ndarray
+        Shape ``(n_draws, K)``, as `nearest_cells` gives them. A point moved into the edge zone has ``keep`` False and
+        its nearest cell as its index; a point moved off the grid has ``keep`` False and the nearest edge cell. So
+        always index through ``keep``: ``np.where(keep, field[iy, ix], np.nan)``. ``keep`` describes the displaced
+        place only: a point that is off the grid at its real place is kept in a draw that moves it onto the grid.
+        Combine it with the real network's own ``keep`` from `nearest_cells`.
+    offsets : np.ndarray
+        Shape ``(n_draws, 2)``: each draw's ``(dx, dy)`` in metres. A bearing is measured from +y toward +x.
+
+    Raises
+    ------
+    ValueError
+        ``sx`` and ``sy`` not 1-D of equal length; ``n_draws`` below 1; a band that is not two finite numbers with
+        ``0 <= min <= max``; anything `nearest_cells` refuses. Every check runs before the first draw, so a refused call
+        leaves the generator as it was.
+    TypeError
+        ``n_draws`` not an integer; a band that is not a pair (a single number, or None).
+
+    Notes
+    -----
+    **Draws that lose points.** No draw is rejected; ``keep`` says which points each draw has. On a 219 x 213 km grid
+    with 62-71 gauges and a 30-80 km band, about half the draws lost at least one gauge. Two treatments held their
+    level on fields that decorrelate well inside the band's minimum, and they combine:
+
+    - put each draw on the real's footing: score the real network on that draw's kept points too, and use
+      ``real - (real_on_kept - draw)`` as the draw's value;
+    - drop the draws that keep too few points, which favours shifts away from the edges and leaves fewer draws.
+
+    Use both when the network sits near the grid's edge: footing on draws that keep, say, 80 % of the points. With
+    footing alone, draws left with a handful of points make the test conservative. On the network above moved 70 km
+    toward the edge it rejected at 0.05 in under 2 % of unrelated fields. Three points is the least a correlation
+    needs, not a recommendation. For a family of tests (`modverif.stats.maxt_adjust`), use one call for every test,
+    and drop a draw from every test or from none.
+
+    **Shared cells.** Two displaced points can fall in one cell where the real ones do not (in 16-22 % of the draws
+    above, one pair at most).
+
+    Examples
+    --------
+    >>> rng = np.random.default_rng(1)
+    >>> iy, ix, keep, off = displaced_cells(gx, gy, sx, sy, 5, 999, rng, (30.0, 80.0))   # doctest: +SKIP
+    >>> vals = np.where(keep, field[iy, ix], np.nan)                       # (999, K)    # doctest: +SKIP
+    """
+    sx = np.ma.filled(np.ma.asarray(sx, dtype=np.float64), np.nan)
+    sy = np.ma.filled(np.ma.asarray(sy, dtype=np.float64), np.nan)
+    if sx.ndim != 1 or sx.shape != sy.shape:
+        raise ValueError(f'sx and sy must be 1-D and of equal length, got shapes {sx.shape} and {sy.shape}')
+    if isinstance(n_draws, (bool, np.bool_)) or not isinstance(n_draws, (int, np.integer)):
+        raise TypeError(f'n_draws must be an integer, got {n_draws!r}')
+    if n_draws < 1:
+        raise ValueError(f'n_draws must be at least 1, got {n_draws}')
+    lo, hi = (float(v) for v in null_dist_km)
+    if not (np.isfinite(lo) and np.isfinite(hi) and 0.0 <= lo <= hi):
+        raise ValueError(f'null_dist_km must be two finite distances with 0 <= min <= max, got {tuple(null_dist_km)}')
+    nearest_cells(gx, gy, sx, sy, edge_cells)          # refuses bad axes or edge_cells before any draw
+
+    u = rng.uniform([0.0, lo], [2 * np.pi, hi], size=(int(n_draws), 2))      # (bearing, distance) per draw
+    dist = u[:, 1] * 1000.0
+    ox, oy = dist * np.sin(u[:, 0]), dist * np.cos(u[:, 0])
+    iy, ix, keep, _ = nearest_cells(gx, gy, sx[None] + ox[:, None], sy[None] + oy[:, None], edge_cells)
+    return iy, ix, keep, np.column_stack([ox, oy])
 
 
 def vector_coherence(dx: np.ndarray, dy: np.ndarray) -> tuple[float, float, float, float]:

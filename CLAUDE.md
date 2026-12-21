@@ -31,7 +31,9 @@ All inputs/outputs use the [cfdb](https://github.com/mullenkamp/cfdb) format. St
   coherence and field-shift objective. A neighbourhood search flatters even a skill-less model, so
   `null_improvement` is not optional decoration. `nearest_cells` is the guarded point-to-cell matcher (exact
   nearest centre, MET's NEAREST at ties and edges, checked against frozen MET output in `tests/reference/`); the
-  other functions still use `nearest_indices`' first-step arithmetic.
+  other functions still use `nearest_indices`' first-step arithmetic. `displaced_cells` gives `null_improvement`'s
+  displaced networks as cells, for any statistic; its random stream equals `null_improvement`'s attempts, and its
+  docstring's warning (over-rejection on smooth fields) carries measured sizes.
 - `modverif/spatial.py` — Variogram (nugget-fixed fit + bootstrap), Moran's I with permutation
   inference, k-means regionalisation.
 - `modverif/stats.py` — Permutation p-values, Holm correction, `maxt_adjust` (family-wise control for tests that share their

@@ -108,7 +108,7 @@ def maxt_adjust(observed, null, side: str = 'greater', rtol: float | None = None
 
           ok = np.isfinite(observed)
           keep = (np.isfinite(null) == ok).all(axis=1)
-          p = maxt_adjust(observed[ok], null[keep][:, ok])
+          p = maxt_adjust(observed[ok], null[np.ix_(keep, ok)])
 
       The smallest p is then ``1 / (B' + 1)`` for the ``B'`` draws kept. If no draw fails where the observed did, none
       is kept, and these draws hold no valid test.

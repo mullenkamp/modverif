@@ -18,11 +18,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+import modverif.match as match_module
 from modverif.match import (
     MIN_GAUGES_FOR_IMPROVEMENT,
     REGULAR_RTOL,
     best_match_locate,
     cell_id,
+    displaced_cells,
     field_shift_objective,
     grid_best_match,
     logvar_improvement,
@@ -560,6 +562,198 @@ def test_grid_best_match_marks_off_footprint_points():
     pt, bm = grid_best_match(field, gx, gy, sx, sy, np.array([50.0, 50.0]), 2000.0)
     assert np.isnan(pt[0]) and np.isnan(bm[0])
     assert pt[1] == pytest.approx(50.0) and bm[1] == pytest.approx(50.0)
+
+
+# -------------------------------------------------------------------------------- displaced_cells
+# A non-square grid (80 x 90 km), an asymmetric network of 7 points and 11 draws, so a transposed broadcast, swapped
+# axes or swapped coordinates all change the answer. Seeds avoid 0, the lab's seed.
+SHIFT_SX = np.array([12_300.0, 25_700.0, 40_100.0, 44_900.0, 61_200.0, 70_400.0, 83_600.0])
+SHIFT_SY = np.array([8_800.0, 61_500.0, 33_300.0, 47_000.0, 20_200.0, 72_900.0, 55_100.0])
+
+
+def _scalar_offsets(seed, n, band):
+    """The lab's and `null_improvement`'s loop: a bearing, then a distance, per draw."""
+    rng = np.random.default_rng(seed)
+    out = []
+    for _ in range(n):
+        ang = rng.uniform(0, 2 * np.pi)
+        dist = rng.uniform(*band) * 1000.0
+        out.append((dist * np.sin(ang), dist * np.cos(ang)))
+    return np.array(out), rng
+
+
+def test_displaced_cells_draws_the_scalar_stream():
+    """The batched draw gives the scalar loop's offsets bit for bit, and leaves the generator in the same state."""
+    gx, gy = toy_grid()
+    rng = np.random.default_rng(20261221)
+    *_, off = displaced_cells(gx, gy, SHIFT_SX, SHIFT_SY, 3, 11, rng, (30.0, 80.0))
+    want, rng_want = _scalar_offsets(20261221, 11, (30.0, 80.0))
+    np.testing.assert_array_equal(off, want)
+    assert rng.random() == rng_want.random(), 'the generator was not left where the scalar loop leaves it'
+
+
+def test_displaced_cells_offsets_are_frozen():
+    """Three offsets frozen from numpy 2.4.2's scalar loop: a change in numpy's stream shows here, where the test above
+    would move with it."""
+    gx, gy = toy_grid()
+    *_, off = displaced_cells(gx, gy, SHIFT_SX, SHIFT_SY, 3, 3, np.random.default_rng(20261221), (30.0, 80.0))
+    np.testing.assert_allclose(off, [[-32471.45761903431, 20534.580960714473],
+                                     [-39695.27807578971, 6071.982742519023],
+                                     [26348.532018797257, 62041.812942896984]], rtol=1e-12)
+
+
+def test_displaced_cells_are_null_improvements_attempts(monkeypatch):
+    """The same seed displaces the network to the same places in `null_improvement`, attempt by attempt."""
+    field, gx, gy, sx, sy, gen = _random_field_and_gauges(seed=3)
+    obs = gen.gamma(2.0, 30.0, len(sx))
+    seen = []
+    real = match_module.grid_best_match
+
+    def spy(f, gx_, gy_, sx_, sy_, *a):
+        seen.append((sx_.copy(), sy_.copy()))
+        return real(f, gx_, gy_, sx_, sy_, *a)
+    monkeypatch.setattr(match_module, 'grid_best_match', spy)
+    null_improvement(field, gx, gy, sx, sy, obs, 4000.0, 6, np.random.default_rng(11))
+    monkeypatch.undo()
+    *_, off = displaced_cells(gx, gy, sx, sy, 0, len(seen), np.random.default_rng(11), (30.0, 80.0))
+    for b, (px, py) in enumerate(seen):
+        np.testing.assert_array_equal(px, sx + off[b, 0], err_msg=f'attempt {b}: x differs')
+        np.testing.assert_array_equal(py, sy + off[b, 1], err_msg=f'attempt {b}: y differs')
+
+
+def test_displaced_cells_moves_every_point_by_its_draws_offset():
+    """Each draw's cells and keep are `nearest_cells` of the network moved by that draw's offset, in shape (n, K)."""
+    gx, gy = toy_grid()
+    iy, ix, keep, off = displaced_cells(gx, gy, SHIFT_SX, SHIFT_SY, 3, 11, np.random.default_rng(5), (5.0, 30.0))
+    assert iy.shape == ix.shape == keep.shape == (11, 7) and off.shape == (11, 2)
+    assert keep.any() and not keep.all(), 'the fixture must lose some points, or the edge rule goes unchecked'
+    for b in range(11):
+        wy, wx, wk, _ = nearest_cells(gx, gy, SHIFT_SX + off[b, 0], SHIFT_SY + off[b, 1], 3)
+        np.testing.assert_array_equal(iy[b], wy, err_msg=f'draw {b}: rows')
+        np.testing.assert_array_equal(ix[b], wx, err_msg=f'draw {b}: columns')
+        np.testing.assert_array_equal(keep[b], wk, err_msg=f'draw {b}: keep')
+
+
+def test_displaced_cells_offsets_do_not_depend_on_the_network():
+    gx, gy = toy_grid()
+    *_, a = displaced_cells(gx, gy, SHIFT_SX, SHIFT_SY, 3, 11, np.random.default_rng(5), (5.0, 30.0))
+    *_, b = displaced_cells(gx, gy, SHIFT_SX[:2], SHIFT_SY[:2], 3, 11, np.random.default_rng(5), (5.0, 30.0))
+    np.testing.assert_array_equal(a, b)
+
+
+class _FixedDraws:
+    """A stand-in generator whose uniform() returns given (bearing, distance) pairs."""
+
+    def __init__(self, pairs):
+        self.pairs = np.array(pairs, float)
+
+    def uniform(self, low, high, size):
+        assert size == self.pairs.shape
+        return self.pairs
+
+
+def test_displaced_cells_bearing_runs_from_plus_y_toward_plus_x():
+    gx, gy = toy_grid()
+    *_, off = displaced_cells(gx, gy, SHIFT_SX, SHIFT_SY, 0, 3,
+                              _FixedDraws([[0.0, 10.0], [np.pi / 2, 10.0], [np.pi, 2.5]]), (0.0, 80.0))
+    np.testing.assert_allclose(off, [[0.0, 10_000.0], [10_000.0, 0.0], [0.0, -2_500.0]], atol=1e-9)
+
+
+def test_displaced_cells_edge_rule():
+    """Off the grid: keep False, indices still inside. A zero band: the real network in every draw. A masked point, in
+    sx or in sy, is off the grid in every draw."""
+    gx, gy = toy_grid()
+    iy, ix, keep, _ = displaced_cells(gx, gy, SHIFT_SX, SHIFT_SY, 0, 4, np.random.default_rng(6), (500.0, 600.0))
+    assert not keep.any()
+    assert iy.min() >= 0 and iy.max() < len(gy) and ix.min() >= 0 and ix.max() < len(gx)
+
+    wy, wx, wk, _ = nearest_cells(gx, gy, SHIFT_SX, SHIFT_SY, 3)
+    iy, ix, keep, off = displaced_cells(gx, gy, SHIFT_SX, SHIFT_SY, 3, 4, np.random.default_rng(6), (0.0, 0.0))
+    assert (off == 0).all()
+    np.testing.assert_array_equal(iy, np.broadcast_to(wy, iy.shape))
+    np.testing.assert_array_equal(ix, np.broadcast_to(wx, ix.shape))
+    np.testing.assert_array_equal(keep, np.broadcast_to(wk, keep.shape))
+
+    sx = np.ma.masked_array(SHIFT_SX, mask=[False, True, False, False, False, False, False])
+    sy = np.ma.masked_array(SHIFT_SY, mask=[False, False, False, True, False, False, False])
+    keep = displaced_cells(gx, gy, sx, sy, 0, 4, np.random.default_rng(6), (0.0, 1.0))[2]
+    assert not keep[:, 1].any() and not keep[:, 3].any() and keep[:, 0].all()
+
+
+def test_displaced_cells_keep_describes_the_displaced_place_only():
+    """A point off the grid at its real place is kept in a draw that moves it onto the grid. So a caller must combine
+    `keep` with the real network's own `keep` (the docstring and `match.md` say so)."""
+    gx, gy = toy_grid()
+    sx, sy = np.array([-10_000.0, 30_000.0]), np.array([40_000.0, 40_000.0])
+    real_keep = nearest_cells(gx, gy, sx, sy, 0)[2]
+    keep = displaced_cells(gx, gy, sx, sy, 0, 1, _FixedDraws([[np.pi / 2, 20.0]]), (0.0, 80.0))[2]
+    assert list(real_keep) == [False, True]
+    assert list(keep[0]) == [True, True]
+
+
+def test_displaced_cells_distances_and_bearings_are_uniform():
+    """Uniform in distance (not in area) and in bearing, over 20,000 draws."""
+    gx, gy = toy_grid()
+    *_, off = displaced_cells(gx, gy, SHIFT_SX[:1], SHIFT_SY[:1], 0, 20_000, np.random.default_rng(8), (30.0, 80.0))
+    q = np.linspace(0.1, 0.9, 9)
+    dist_km = np.hypot(off[:, 0], off[:, 1]) / 1000.0
+    bearing = np.arctan2(off[:, 0], off[:, 1]) % (2 * np.pi)
+    np.testing.assert_allclose(np.quantile(dist_km, q), 30.0 + 50.0 * q, atol=1.0)
+    np.testing.assert_allclose(np.quantile(bearing, q), 2 * np.pi * q, atol=0.1)
+    assert dist_km.min() >= 30.0 and dist_km.max() <= 80.0
+
+
+def test_displaced_cells_null_behaves_on_a_field_that_decorrelates_within_a_cell():
+    """Behaviour, as `docs/development.md` asks of a method with no reference: on independent noise (correlated over
+    less than one cell, far inside the band's minimum), r against 99 draws rejects at 0.05 in about 5 % of unrelated
+    fields, and always with the gauges reading the field. It covers only this regime: on a field correlated over tens
+    of km the test rejects too often (the docstring's warning). Any cells unrelated to the network would pass it, so it
+    checks the method, not the implementation."""
+    gx = gy = np.arange(200) * 1000.0
+    gen = np.random.default_rng(9)
+    sx, sy = gen.uniform(85_000, 115_000, 30), gen.uniform(85_000, 115_000, 30)
+    iy0, ix0, _, _ = nearest_cells(gx, gy, sx, sy, 0)
+    unrelated = signal = 0
+    for _ in range(200):
+        field = gen.standard_normal((200, 200))
+        iy, ix, keep, _ = displaced_cells(gx, gy, sx, sy, 0, 99, gen, (30.0, 60.0))
+        assert keep.all()
+        draws = field[iy, ix]
+        for obs, tally in ((gen.standard_normal(30), 'unrelated'), (field[iy0, ix0] + 0.1 * gen.standard_normal(30),
+                                                                     'signal')):
+            real = np.corrcoef(field[iy0, ix0], obs)[0, 1]
+            d, o = draws - draws.mean(1, keepdims=True), obs - obs.mean()
+            null = (d @ o) / np.sqrt((d ** 2).sum(1) * (o ** 2).sum())
+            p = (1 + (null >= real).sum()) / 100
+            if tally == 'unrelated':
+                unrelated += p <= 0.05
+            else:
+                signal += p <= 0.05
+    assert 2 <= unrelated <= 20, f'{unrelated} of 200 unrelated fields rejected at 0.05'
+    assert signal == 200
+
+
+@pytest.mark.parametrize('kwargs, error, message', [
+    ({'sx': np.zeros((11, 7)), 'sy': np.zeros((11, 7))}, ValueError, 'must be 1-D and of equal length'),
+    ({'sy': SHIFT_SY[:3]}, ValueError, 'must be 1-D and of equal length'),
+    ({'n_draws': 0}, ValueError, 'n_draws must be at least 1'),
+    ({'n_draws': 2.5}, TypeError, 'n_draws must be an integer'),
+    ({'n_draws': True}, TypeError, 'n_draws must be an integer'),
+    ({'null_dist_km': (-5.0, 5.0)}, ValueError, 'null_dist_km must be two finite'),
+    ({'null_dist_km': (80.0, 30.0)}, ValueError, 'null_dist_km must be two finite'),
+    ({'null_dist_km': (30.0, np.inf)}, ValueError, 'null_dist_km must be two finite'),
+    ({'null_dist_km': (np.nan, 80.0)}, ValueError, 'null_dist_km must be two finite'),
+    ({'edge_cells': 45}, ValueError, 'leaves no interior cell'),
+])
+def test_displaced_cells_refuses_before_drawing(kwargs, error, message):
+    """Each refusal names its cause, and the generator is left untouched."""
+    gx, gy = toy_grid()
+    args = {'sx': SHIFT_SX, 'sy': SHIFT_SY, 'edge_cells': 3, 'n_draws': 11, 'null_dist_km': (30.0, 80.0)} | kwargs
+    rng = np.random.default_rng(4)
+    with pytest.raises(error, match=message):
+        displaced_cells(gx, gy, args['sx'], args['sy'], args['edge_cells'], args['n_draws'], rng,
+                        args['null_dist_km'])
+    assert rng.random() == np.random.default_rng(4).random(), 'a refused call advanced the generator'
 
 
 # ---------------------------------------------------------------- displacement (the other guards)
