@@ -9,7 +9,7 @@ on PyPI — a changelog that claims a release which is not installable is worse 
 Entries record *why* a change was made where the reason is not obvious from the name. Anything that
 can change a number a user has already published is called out explicitly.
 
-## [Unreleased]
+## [0.9.0] — 2026-12-21
 
 **Breaking: `modverif.wrfio` is removed** (see "Removed"). Nothing else that shipped in 0.8.0 changed behaviour, so no
 published number can change.

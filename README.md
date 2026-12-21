@@ -49,6 +49,15 @@ Track cyclones independently in two datasets and compare:
 - Depth bias, timing offset and track separation, each track compared at its own minimum
 - Per-variable metrics within the cyclone region
 
+### Point Matching and Significance
+
+Match gauges to a model grid and test a score against resampled nulls. These functions take plain NumPy arrays:
+
+- **Nearest-cell matching** (`match.nearest_cells`): the exact nearest cell centre on a regular projected grid. Points off the grid or in an edge zone are flagged
+- **Neighbourhood search and its null** (`match.neighborhood_match`, `match.null_improvement`): the best-matching cell near each point, and what that search gains by luck
+- **A displacement null for any statistic** (`match.displaced_cells`): the cells of a point network moved by common random offsets. The test is approximate, and its docstring gives the measured sizes
+- **Multiple tests** (`stats.maxt_adjust`, `stats.holm_adjust`, `stats.permutation_pvalue`): single-step maxT adjusted p-values for tests whose null draws were made together, the Holm correction, and permutation p-values with an optional tie tolerance
+
 ### River Flow
 
 Score and diagnose simulated river flow against a gauge. These modules take plain NumPy arrays rather than cfdb datasets:

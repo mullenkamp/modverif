@@ -27,5 +27,6 @@ modverif evaluates model output by comparing gridded datasets or comparing model
 - **Storm composite plots** -- PWAT/MSLP/VIMF overlays with side-by-side model comparison and animated WebP output
 - **Verification plots** -- scatter, station map, time series, performance diagram, Taylor diagram, FSS, wind rose
 - **Spatial and temporal filtering** -- bounding box, boolean mask, start/end time
+- **Point matching and significance** -- exact nearest-cell matching with an edge zone, neighbourhood search and its null, a displacement null for any statistic, and maxT adjusted p-values for tests that share their null draws
 - **River flow** -- water balance, the Lyne–Hollick baseflow index, KGE′ and a low-flow score, flow signatures (FHV, FMS, decile bias, annual maxima, peaks, and the centre of timing), and a stage gate for model changes
 - **All gridded and station I/O via cfdb** -- consistent CF-conventions database format for inputs and outputs
